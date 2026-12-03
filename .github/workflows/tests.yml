@@ -22,13 +22,22 @@ jobs:
 
       # flash_banana.py imports Tkinter at module load, so use the runner's
       # system Python and install the matching Tk binding (no other deps).
-      - name: Install Tkinter
+      # Xvfb provides a display so the real-Tk DPI layout tests run instead
+      # of being skipped.
+      - name: Install Tkinter and Xvfb
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk
+          sudo apt-get install -y python3-tk xvfb
 
       - name: Verify the source compiles
         run: python3 -m py_compile flash_banana.py
 
       - name: Run the test suite
-        run: python3 -m unittest discover -s tests -v
+        run: xvfb-run -a python3 -m unittest discover -s tests -v
+
+      - name: Ensure the real-Tk DPI layout tests ran
+        run: |
+          xvfb-run -a python3 -m unittest tests.test_ui_scaling -v 2>&1 | tee dpi.log
+          if grep -q "skipped" dpi.log; then
+            echo "Tk layout tests were skipped"; exit 1
+          fi
