@@ -2,6 +2,7 @@
 build/
 dist/
 *.manifest
+!BananaLinuxFlasher.manifest
 
 # Python
 __pycache__/

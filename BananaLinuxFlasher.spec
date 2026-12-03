@@ -51,6 +51,8 @@ if os.path.isdir(fonts_dir):
               for name in sorted(os.listdir(fonts_dir))
               if name.endswith((".ttf", ".txt"))]
 app_icon = icon_ico if os.path.exists(icon_ico) else None
+manifest_file = os.path.join(project_root, "BananaLinuxFlasher.manifest")
+app_manifest = manifest_file if (os.name == "nt" and os.path.exists(manifest_file)) else None
 
 # --- Windows version resource ---------------------------------------------
 with open(os.path.join(project_root, "flash_banana.py"), encoding="utf-8") as fh:
@@ -154,5 +156,6 @@ exe = EXE(
     entitlements_file=None,
     icon=app_icon,
     version=version_info,
+    manifest=app_manifest,
     uac_admin=False,          # GUI runs as the user; the write elevates on demand
 )

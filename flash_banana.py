@@ -168,6 +168,14 @@ CHROME_STOPS = ("#ffffff", "#b6ffff", "#00dbff", "#2449db",
 PIXEL_FONT = "Press Start 2P"
 BODY_FONT = "Chakra Petch"
 
+# Logical 96-DPI (100%) baseline geometry. Scaled dynamically for HiDPI / 4K
+# displays and clamped to the usable desktop work area.
+BASE_DPI = 96.0
+BASE_WINDOW_W = 860
+BASE_WINDOW_H = 820
+BASE_MIN_W = 780
+BASE_MIN_H = 700
+
 # sudo is resolved once at runtime; an empty list means "we are already root".
 SUDO_PREFIX: list[str] = []
 
@@ -255,6 +263,145 @@ def register_bundled_fonts() -> None:
         pass
 
 
+def enable_windows_dpi_awareness() -> bool:
+    """
+    Opt into System DPI awareness on Windows before Tk creates its root window.
+
+    Frozen executables also declare System DPI awareness in their embedded PE
+    manifest (``BananaLinuxFlasher.manifest``); this runtime call covers
+    running ``flash_banana.py`` directly from source and is a harmless no-op
+    when the manifest has already configured awareness (``E_ACCESSDENIED``).
+    Returns True if DPI awareness is active or enabled, False otherwise.
+    """
+    if not IS_WINDOWS:
+        return False
+    try:
+        import ctypes
+        # PROCESS_SYSTEM_DPI_AWARE = 1 (shcore.dll, Windows 8.1+)
+        try:
+            hr = ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            # S_OK (0) or E_ACCESSDENIED (0x80070005 / -2147024891 when already
+            # set by the PE manifest) both mean awareness is active.
+            if hr in (0, -2147024891, 0x80070005):
+                return True
+        except (AttributeError, OSError):
+            pass
+        return bool(ctypes.windll.user32.SetProcessDPIAware())
+    except Exception:
+        return False
+
+
+def _read_ui_scale_override() -> float | None:
+    """Optional ``BANANA_UI_SCALE`` env override (e.g. ``1.5`` or ``2.0``)."""
+    raw = os.environ.get("BANANA_UI_SCALE", "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+        if val > 0 and val == val and val != float("inf"):
+            return val
+    except ValueError:
+        pass
+    return None
+
+
+def _detect_system_dpi(root) -> float:
+    """Return the active display DPI (96.0 at 100% scaling)."""
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            try:
+                get_win_dpi = user32.GetDpiForWindow
+                if hasattr(get_win_dpi, "argtypes"):
+                    get_win_dpi.argtypes = [ctypes.c_void_p]
+                    get_win_dpi.restype = ctypes.c_uint
+                dpi = int(get_win_dpi(root.winfo_id()))
+                if dpi > 0:
+                    return float(dpi)
+            except (AttributeError, OSError, ValueError):
+                pass
+            try:
+                dpi = int(user32.GetDpiForSystem())
+                if dpi > 0:
+                    return float(dpi)
+            except (AttributeError, OSError, ValueError):
+                pass
+        except Exception:
+            pass
+    try:
+        dpi = float(root.winfo_fpixels("1i"))
+        if dpi > 0 and dpi == dpi and dpi != float("inf"):
+            return dpi
+    except Exception:
+        pass
+    return BASE_DPI
+
+
+def _get_work_area(root) -> tuple[int, int]:
+    """Return usable desktop ``(width, height)`` in physical pixels."""
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            rect = (ctypes.c_long * 4)()
+            # SPI_GETWORKAREA = 0x0030 (primary monitor area excluding taskbar)
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, rect, 0):
+                w = int(rect[2] - rect[0])
+                h = int(rect[3] - rect[1])
+                if w > 0 and h > 0:
+                    return (w, h)
+        except Exception:
+            pass
+    try:
+        w = int(root.winfo_screenwidth())
+        h = int(root.winfo_screenheight())
+        if w > 0 and h > 0:
+            return (w, h)
+    except Exception:
+        pass
+    return (BASE_WINDOW_W, BASE_WINDOW_H)
+
+
+def compute_ui_scale(dpi: float, work_w: int, work_h: int,
+                     override: float | None = None) -> float:
+    """
+    Compute the unified UI scale factor from display DPI and work area.
+
+    On standard 96-DPI displays this returns ``1.0`` (preserving exact legacy
+    geometry). On HiDPI / 4K displays (150%–250%), it scales proportionally
+    with DPI while capping the factor so the full window (header, cards,
+    activity log, and footer) fits comfortably within the usable work area
+    without hiding behind the taskbar.
+    """
+    if override is not None:
+        return max(0.75, min(float(override), 3.0))
+    raw_scale = max(1.0, min(float(dpi) / BASE_DPI, 3.0))
+    if work_w > 0 and work_h > 0 and raw_scale > 1.0:
+        # Leave room for the window title bar, borders, and breathing margin.
+        usable_w = max(320, work_w - round(32 * raw_scale))
+        usable_h = max(320, work_h - round(64 * raw_scale))
+        fit_scale = min(usable_w / BASE_WINDOW_W, usable_h / BASE_WINDOW_H)
+        return max(1.0, min(raw_scale, fit_scale))
+    return raw_scale
+
+
+def compute_window_geometry(scale: float, work_w: int, work_h: int,
+                            req_w: int = 0, req_h: int = 0) -> tuple[int, int, int, int]:
+    """Return ``(width, height, min_w, min_h)`` scaled and clamped to work area."""
+    target_w = max(round(BASE_WINDOW_W * scale), int(req_w or 0))
+    target_h = max(round(BASE_WINDOW_H * scale), int(req_h or 0))
+    if work_w > 0 and work_h > 0:
+        usable_w = max(320, work_w - round(32 * scale))
+        usable_h = max(320, work_h - round(64 * scale))
+        width = min(target_w, usable_w)
+        height = min(target_h, usable_h)
+    else:
+        width, height = target_w, target_h
+    min_w = min(round(BASE_MIN_W * scale), width)
+    min_h = min(round(BASE_MIN_H * scale), height)
+    return (width, height, min_w, min_h)
+
+
 class PixelButton(tk.Canvas):
     """
     The site's .btn: a skewed slab with a hard offset shadow.
@@ -268,7 +415,8 @@ class PixelButton(tk.Canvas):
     SKEW = 6     # px of horizontal lean across the button height
 
     def __init__(self, parent, text: str, command=None, variant: str = "main",
-                 font=None, bg: str = BG, state: str = "normal"):
+                 font=None, bg: str = BG, state: str = "normal",
+                 scale: float = 1.0):
         self._font = tkfont.Font(parent, font=font or ("TkDefaultFont", 9))
         self._text = text
         self._command = command
@@ -277,13 +425,22 @@ class PixelButton(tk.Canvas):
         self._hover = False
         self._pressed = False
         self._focused = False
-        pad_x, pad_y = 18, 10
-        self._face_w = self._font.measure(text) + 2 * pad_x + self.SKEW
+        self._scale = max(0.75, float(scale))
+        self._shadow = max(2, round(self.SHADOW * self._scale))
+        self._skew = max(2, round(self.SKEW * self._scale))
+        self._outline_w = max(2, round(3 * self._scale))
+        self._hover_lift = -max(1, round(2 * self._scale))
+        self._text_nudge = max(1, round(1 * self._scale))
+        pad_x = max(8, round(18 * self._scale))
+        pad_y = max(5, round(10 * self._scale))
+        self._face_w = self._font.measure(text) + 2 * pad_x + self._skew
         self._face_h = self._font.metrics("linespace") + 2 * pad_y
-        pad = 3   # room for the hover lift
+        # Room for hover lift plus half the polygon stroke width so borders
+        # never clip against the top/left canvas boundary at any DPI scale.
+        pad = max(3, abs(self._hover_lift) + (self._outline_w + 1) // 2 + 1)
         super().__init__(
-            parent, width=self._face_w + self.SHADOW + 2 * pad,
-            height=self._face_h + self.SHADOW + 2 * pad, bg=bg,
+            parent, width=self._face_w + self._shadow + 2 * pad,
+            height=self._face_h + self._shadow + 2 * pad, bg=bg,
             highlightthickness=0, bd=0,
             takefocus=0 if state == "disabled" else 1,
             cursor="hand2" if state != "disabled" else "",
@@ -333,7 +490,7 @@ class PixelButton(tk.Canvas):
             self._command()
 
     def _slab(self, x: int, y: int, **kw) -> None:
-        w, h, k = self._face_w, self._face_h, self.SKEW
+        w, h, k = self._face_w, self._face_h, self._skew
         self.create_polygon(x + k, y, x + w, y, x + w - k, y + h, x, y + h, **kw)
 
     def _draw(self) -> None:
@@ -349,17 +506,18 @@ class PixelButton(tk.Canvas):
         lift = 0
         if not disabled:
             if self._pressed:
-                lift = self.SHADOW - 1
+                lift = self._shadow - 1
             elif self._hover or self._focused:
-                lift = -2
+                lift = self._hover_lift
                 shadow = LABEL
         base = self._pad
         if not (self._pressed and not disabled):
-            self._slab(base + self.SHADOW, base + self.SHADOW, fill=shadow,
+            self._slab(base + self._shadow, base + self._shadow, fill=shadow,
                        outline=shadow)
         x = y = base + lift
-        self._slab(x, y, fill=face, outline=edge, width=3)
-        self.create_text(x + self._face_w / 2, y + self._face_h / 2 + 1,
+        self._slab(x, y, fill=face, outline=edge, width=self._outline_w)
+        self.create_text(x + self._face_w / 2,
+                         y + self._face_h / 2 + self._text_nudge,
                          text=self._text.upper(), fill=ink, font=self._font)
 
 
@@ -2470,12 +2628,24 @@ class BananaFlasherApp(tk.Tk):
     POLL_MS = 80
 
     def __init__(self):
+        enable_windows_dpi_awareness()
         register_bundled_fonts()
         super().__init__()
         self.title(f"{APP_NAME} {APP_VERSION}")
-        self.minsize(780, 700)
-        self.geometry("860x820")
         self.configure(background=BG)
+
+        # Resolve display DPI and usable desktop work area once so fonts,
+        # paddings, borders, controls, and window geometry scale in lockstep.
+        # Note: we intentionally do NOT override ``tk scaling`` — Windows Tk
+        # already sets it from the system DPI when DPI-aware, and overriding
+        # it on X11/Xft desynchronises Tk's pixel->point conversion from
+        # Xft.dpi and shrinks negative-pixel font sizes.
+        self._dpi = _detect_system_dpi(self)
+        self._work_area = _get_work_area(self)
+        self._scale = compute_ui_scale(
+            self._dpi, self._work_area[0], self._work_area[1],
+            _read_ui_scale_override(),
+        )
 
         # Window / taskbar icon (bundled next to the source, or via PyInstaller).
         self._icon_image: tk.PhotoImage | None = None
@@ -2502,6 +2672,7 @@ class BananaFlasherApp(tk.Tk):
 
         self._build_style()
         self._build_ui()
+        self._apply_window_geometry()
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(self.POLL_MS, self._drain_queue)
@@ -2511,6 +2682,59 @@ class BananaFlasherApp(tk.Tk):
         self._query_release_async()
         self._report_elevation_status()
 
+    # --------------------------------------------------------------- scaling
+    def _s(self, value: float, minimum: int = 1) -> int:
+        """Scale a 96-DPI pixel dimension by the active UI scale factor."""
+        if value == 0:
+            return 0
+        return max(minimum, round(value * self._scale))
+
+    def _font(self, family: str, pt: float, *styles: str) -> tuple:
+        """
+        Return a Tk font tuple sized in exact physical pixels for ``self._scale``.
+
+        Negative pixel sizes in Tk behave identically on Windows GDI and Linux
+        Xft, guaranteeing fonts stay in exact 1:1 lockstep with scaled
+        paddings, buttons, and work-area-clamped window geometry. On macOS,
+        Tk Aqua uses 72-DPI logical coordinates (Cocoa handles Retina backing
+        scale), so points map 1:1 to Tk pixels.
+        """
+        pt_to_px = 1.0 if IS_MACOS else (BASE_DPI / 72.0)
+        px = -max(8, round(pt * pt_to_px * self._scale))
+        return (family, px, *styles)
+
+    def _apply_window_geometry(self) -> None:
+        """Apply DPI-scaled initial size and minsize clamped to the work area."""
+        self.update_idletasks()
+        width, height, min_w, min_h = compute_window_geometry(
+            self._scale,
+            self._work_area[0],
+            self._work_area[1],
+            self.winfo_reqwidth(),
+            self.winfo_reqheight(),
+        )
+        self.minsize(min_w, min_h)
+        self.geometry(f"{width}x{height}")
+
+    def _bind_wraplength(self, label: tk.Label, container, initial: int,
+                         margin: int = 0) -> None:
+        """Keep a wrapping Label synced to its container width as the window resizes."""
+        label.configure(wraplength=self._s(initial))
+        min_wrap = self._s(200)
+
+        def _sync(event) -> None:
+            if event.widget is not container:
+                return
+            target = max(min_wrap, event.width - margin)
+            try:
+                current = int(label.cget("wraplength"))
+            except (TypeError, ValueError, tk.TclError):
+                current = 0
+            if abs(current - target) >= 2:
+                label.configure(wraplength=target)
+
+        container.bind("<Configure>", _sync, add="+")
+
     # --------------------------------------------------------------- branding
     def _apply_window_icon(self) -> None:
         """Set the window/taskbar icon from the bundled asset when present."""
@@ -2518,7 +2742,10 @@ class BananaFlasherApp(tk.Tk):
         png = resource_path(os.path.join("docs", "banana.png"))
         try:
             if IS_WINDOWS and os.path.exists(ico):
+                # Use the multi-resolution .ico directly on Windows so crisp
+                # 16/24/32/48/64/128/256px entries are chosen at every DPI.
                 self.iconbitmap(ico)
+                return
             if os.path.exists(png):
                 self._icon_image = tk.PhotoImage(file=png)
                 self.iconphoto(True, self._icon_image)
@@ -2554,16 +2781,16 @@ class BananaFlasherApp(tk.Tk):
         px_family = pick_family(self, (PIXEL_FONT,), "")
         self._font_ui = ui_family
         self._font_mono = mono_family
-        self._font_base = (ui_family, 10)
+        self._font_base = self._font(ui_family, 10)
         if px_family:
-            self._font_px = lambda size: (px_family, size)
+            self._font_px = lambda size: self._font(px_family, size)
         else:
-            self._font_px = lambda size: (ui_family, size + 3, "bold")
+            self._font_px = lambda size: self._font(ui_family, size + 3, "bold")
 
-        f_sub = (ui_family, 10)
-        f_body = (ui_family, 10)
-        f_status = (ui_family, 13, "bold")
-        f_small = (ui_family, 9)
+        f_sub = self._font(ui_family, 10)
+        f_body = self._font(ui_family, 10)
+        f_status = self._font(ui_family, 13, "bold")
+        f_small = self._font(ui_family, 9)
 
         # --- base surfaces --------------------------------------------------
         style.configure(".", background=BG, foreground=INK, font=f_body)
@@ -2592,7 +2819,8 @@ class BananaFlasherApp(tk.Tk):
 
         # --- inputs ---------------------------------------------------------
         style.configure("TRadiobutton", background=SURFACE, foreground=INK,
-                        font=f_body, padding=(2, 3), indicatorsize=15,
+                        font=f_body, padding=(self._s(2), self._s(3)),
+                        indicatorsize=self._s(15),
                         indicatorbackground=BG, indicatorforeground=ACCENT,
                         upperbordercolor=BORDER, lowerbordercolor=BORDER)
         style.map(
@@ -2603,7 +2831,8 @@ class BananaFlasherApp(tk.Tk):
             indicatorforeground=[("selected", ACCENT)],
         )
         style.configure("TCheckbutton", background=SURFACE, foreground=MUTED,
-                        font=f_small, padding=(2, 4), indicatorsize=14,
+                        font=f_small, padding=(self._s(2), self._s(4)),
+                        indicatorsize=self._s(14),
                         indicatorbackground=BG, indicatorforeground=CYAN,
                         upperbordercolor=BORDER, lowerbordercolor=BORDER)
         style.map(
@@ -2614,7 +2843,8 @@ class BananaFlasherApp(tk.Tk):
         style.configure("TCombobox", fieldbackground=LOG_BG, background=LOG_BG,
                         foreground=INK, bordercolor=BORDER, arrowcolor=CYAN,
                         lightcolor=SURFACE, darkcolor=SURFACE,
-                        padding=(10, 7), relief="flat")
+                        arrowsize=self._s(14),
+                        padding=(self._s(10), self._s(7)), relief="flat")
         style.map(
             "TCombobox",
             fieldbackground=[("readonly", LOG_BG), ("disabled", "#121212")],
@@ -2628,22 +2858,25 @@ class BananaFlasherApp(tk.Tk):
         style.configure("TEntry", fieldbackground=LOG_BG, foreground=INK,
                         insertcolor=INK,
                         bordercolor=BORDER, lightcolor=SURFACE, darkcolor=SURFACE,
-                        padding=(8, 7), relief="flat")
+                        padding=(self._s(8), self._s(7)), relief="flat")
         style.map("TEntry", bordercolor=[("focus", CYAN)])
 
         # --- progress -------------------------------------------------------
         style.configure("Horizontal.TProgressbar", troughcolor=LOG_BG,
                         background=ACCENT, bordercolor=BORDER,
-                        lightcolor=ACCENT, darkcolor=ACCENT, thickness=16)
+                        lightcolor=ACCENT, darkcolor=ACCENT,
+                        thickness=self._s(16))
         style.configure("Done.Horizontal.TProgressbar", troughcolor=LOG_BG,
                         background=CYAN, bordercolor=BORDER,
-                        lightcolor=CYAN, darkcolor=CYAN, thickness=16)
+                        lightcolor=CYAN, darkcolor=CYAN,
+                        thickness=self._s(16))
 
         # --- dark scrollbar for the log ------------------------------------
         style.configure("Log.Vertical.TScrollbar", background="#242424",
                         troughcolor=LOG_BG, bordercolor=LOG_BG,
                         arrowcolor=LOG_DIM, lightcolor="#242424",
-                        darkcolor="#242424", relief="flat")
+                        darkcolor="#242424", width=self._s(14),
+                        arrowsize=self._s(14), relief="flat")
         style.map("Log.Vertical.TScrollbar",
                   background=[("active", "#494949")])
 
@@ -2658,42 +2891,59 @@ class BananaFlasherApp(tk.Tk):
     def _card(self, parent, step: int, title: str):
         """An outlined panel with a pink step badge and a yellow pixel heading."""
         outer = tk.Frame(parent, bg=SURFACE, bd=0,
-                         highlightbackground=BORDER, highlightthickness=2)
-        outer.pack(fill="x", pady=(0, 10))
-        inner = tk.Frame(outer, bg=SURFACE, padx=18, pady=11)
+                         highlightbackground=BORDER,
+                         highlightthickness=self._s(2))
+        outer.pack(fill="x", pady=(0, self._s(10)))
+        inner = tk.Frame(outer, bg=SURFACE, padx=self._s(18), pady=self._s(11))
         inner.pack(fill="both", expand=True)
 
         head = tk.Frame(inner, bg=SURFACE)
-        head.pack(fill="x", anchor="w", pady=(0, 4))
+        head.pack(fill="x", anchor="w", pady=(0, self._s(4)))
         tk.Label(head, text=str(step), bg=ACCENT, fg=ACCENT_TX,
-                 font=self._font_px(9), padx=7, pady=4).pack(side="left")
+                 font=self._font_px(9), padx=self._s(7),
+                 pady=self._s(4)).pack(side="left")
         tk.Label(head, text=title.upper(), bg=SURFACE, fg=LABEL,
-                 font=self._font_px(9)).pack(side="left", padx=(12, 0))
+                 font=self._font_px(9)).pack(side="left",
+                                             padx=(self._s(12), 0))
         return inner
 
     def _hint(self, parent, text: str, wrap: int):
-        tk.Label(parent, text=text, bg=SURFACE, fg=FAINT,
-                 font=(self._font_ui, 9), justify="left", wraplength=wrap,
-                 anchor="w").pack(fill="x", anchor="w", pady=(8, 0))
+        lbl = tk.Label(parent, text=text, bg=SURFACE, fg=FAINT,
+                       font=self._font(self._font_ui, 9), justify="left",
+                       wraplength=self._s(wrap), anchor="w")
+        lbl.pack(fill="x", anchor="w", pady=(self._s(8), 0))
+        self._bind_wraplength(lbl, parent, wrap, margin=self._s(36))
+        return lbl
 
     def _button(self, parent, text: str, command, variant: str = "main",
                 state: str = "normal", bg: str = SURFACE) -> PixelButton:
         return PixelButton(parent, text, command=command, variant=variant,
-                           font=self._font_px(8), bg=bg, state=state)
+                           font=self._font_px(8), bg=bg, state=state,
+                           scale=self._scale)
 
     def _chrome_rule(self, parent, height: int = 7) -> None:
-        """The site's chrome gradient, stacked as 1px bands under the header."""
-        rule = tk.Canvas(parent, height=height, bg=BG, highlightthickness=0, bd=0)
+        """The site's chrome gradient, stacked as bands under the header."""
+        scaled_h = self._s(height)
+        rule = tk.Canvas(parent, height=scaled_h, bg=BG,
+                         highlightthickness=0, bd=0)
         rule.pack(fill="x")
         last = len(CHROME_STOPS) - 1
-        for row in range(height):
-            colour = CHROME_STOPS[round(row * last / max(height - 1, 1))]
-            rule.create_line(0, row, 4000, row, fill=colour)
+
+        def _redraw(event=None) -> None:
+            width = max(int(event.width) if event else rule.winfo_width(), 1)
+            rule.delete("all")
+            for row in range(scaled_h):
+                colour = CHROME_STOPS[round(row * last / max(scaled_h - 1, 1))]
+                rule.create_line(0, row, width, row, fill=colour)
+
+        rule.bind("<Configure>", _redraw)
+        _redraw()
 
     def _load_sprite(self) -> tk.PhotoImage | None:
         path = resource_path(os.path.join("docs", "banana-sprite.png"))
         try:
-            return tk.PhotoImage(file=path).zoom(3)
+            zoom = max(1, round(3 * self._scale))
+            return tk.PhotoImage(file=path).zoom(zoom)
         except Exception:
             return None
 
@@ -2702,13 +2952,14 @@ class BananaFlasherApp(tk.Tk):
         # ---- header slab ---------------------------------------------------
         header = tk.Frame(self, bg=HEADER_BG)
         header.pack(fill="x")
-        header_inner = tk.Frame(header, bg=HEADER_BG, padx=24, pady=12)
+        header_inner = tk.Frame(header, bg=HEADER_BG,
+                                padx=self._s(24), pady=self._s(12))
         header_inner.pack(fill="x")
 
         self._sprite_image = self._load_sprite()
         if self._sprite_image is not None:
             tk.Label(header_inner, image=self._sprite_image, bg=HEADER_BG,
-                     bd=0).pack(side="left", padx=(0, 16))
+                     bd=0).pack(side="left", padx=(0, self._s(16)))
 
         left = tk.Frame(header_inner, bg=HEADER_BG)
         left.pack(side="left", anchor="w")
@@ -2716,14 +2967,15 @@ class BananaFlasherApp(tk.Tk):
                  font=self._font_px(14)).pack(anchor="w")
         tk.Label(left, text="Flash Banana DS or Banana Pocket to a microSD card.",
                  bg=HEADER_BG, fg=HEADER_SUB,
-                 font=(self._font_ui, 10)).pack(anchor="w", pady=(8, 0))
+                 font=self._font(self._font_ui, 10)).pack(anchor="w",
+                                                          pady=(self._s(8), 0))
 
         tk.Label(header_inner, text=f"V{APP_VERSION}", bg=HEADER_BG, fg=LABEL,
                  font=self._font_px(8)).pack(side="right", anchor="n")
         self._chrome_rule(self)
 
         # ---- body ----------------------------------------------------------
-        body = tk.Frame(self, bg=BG, padx=24, pady=12)
+        body = tk.Frame(self, bg=BG, padx=self._s(24), pady=self._s(12))
         body.pack(fill="both", expand=True)
 
         # ---- step 1 : model ------------------------------------------------
@@ -2734,7 +2986,7 @@ class BananaFlasherApp(tk.Tk):
                 variable=self.model_var, command=self._on_model_change,
             ).pack(anchor="w")
         ttk.Label(model_box, textvariable=self.release_var,
-                  style="Detail.TLabel").pack(anchor="w", pady=(8, 0))
+                  style="Detail.TLabel").pack(anchor="w", pady=(self._s(8), 0))
 
         # ---- step 2 : target drive ----------------------------------------
         drive_box = self._card(body, 2, "Select the target drive")
@@ -2747,7 +2999,7 @@ class BananaFlasherApp(tk.Tk):
         self.device_combo.pack(side="left", fill="x", expand=True)
         self.refresh_btn = self._button(drive_row, "Refresh",
                                         self.refresh_devices, variant="ghost")
-        self.refresh_btn.pack(side="left", padx=(10, 0))
+        self.refresh_btn.pack(side="left", padx=(self._s(10), 0))
         self._hint(drive_box,
                    "Only physical drives are listed. The system/OS disk is "
                    "detected and cannot be flashed.", 740)
@@ -2761,38 +3013,41 @@ class BananaFlasherApp(tk.Tk):
             action_box, variable=self.progress_var, maximum=100.0,
             mode="determinate", style="Horizontal.TProgressbar",
         )
-        self.progress.pack(fill="x", pady=(8, 6))
+        self.progress.pack(fill="x", pady=(self._s(8), self._s(6)))
         ttk.Label(action_box, textvariable=self.detail_var,
                   style="Detail.TLabel").pack(anchor="w")
 
         btn_row = ttk.Frame(action_box, style="Card.TFrame")
-        btn_row.pack(fill="x", pady=(8, 0))
+        btn_row.pack(fill="x", pady=(self._s(8), 0))
         self.start_btn = self._button(btn_row, "Download & Flash",
                                       self.start_flash)
         self.start_btn.pack(side="left")
         self.cancel_btn = self._button(btn_row, "Cancel", self.cancel_flash,
                                        variant="ghost", state="disabled")
-        self.cancel_btn.pack(side="left", padx=(8, 0))
+        self.cancel_btn.pack(side="left", padx=(self._s(8), 0))
         ttk.Checkbutton(btn_row, text="Keep downloaded image",
                         variable=self.keep_var).pack(side="right")
 
         # ---- activity log --------------------------------------------------
         log_outer = tk.Frame(body, bg=SURFACE, bd=0,
-                             highlightbackground=BORDER, highlightthickness=2)
-        log_outer.pack(fill="both", expand=True, pady=(0, 4))
-        log_head = tk.Frame(log_outer, bg=SURFACE, padx=18, pady=0)
-        log_head.pack(fill="x", pady=(11, 0))
+                             highlightbackground=BORDER,
+                             highlightthickness=self._s(2))
+        log_outer.pack(fill="both", expand=True, pady=(0, self._s(4)))
+        log_head = tk.Frame(log_outer, bg=SURFACE, padx=self._s(18), pady=0)
+        log_head.pack(fill="x", pady=(self._s(11), 0))
         tk.Label(log_head, text="ACTIVITY LOG", bg=SURFACE, fg=LABEL,
                  font=self._font_px(9)).pack(side="left")
 
-        log_area = tk.Frame(log_outer, bg=LOG_BG, padx=1, pady=1)
-        log_area.pack(fill="both", expand=True, padx=18, pady=(8, 14))
+        log_area = tk.Frame(log_outer, bg=LOG_BG, padx=self._s(1),
+                            pady=self._s(1))
+        log_area.pack(fill="both", expand=True, padx=self._s(18),
+                      pady=(self._s(8), self._s(14)))
         self.log_widget = tk.Text(
             log_area, height=6, wrap="word", state="disabled",
-            font=(self._font_mono, 9), background=LOG_BG, foreground=LOG_TX,
-            insertbackground=LOG_TX, selectbackground=ACCENT,
-            selectforeground=ACCENT_TX,
-            relief="flat", borderwidth=0, padx=12, pady=10,
+            font=self._font(self._font_mono, 9), background=LOG_BG,
+            foreground=LOG_TX, insertbackground=LOG_TX,
+            selectbackground=ACCENT, selectforeground=ACCENT_TX,
+            relief="flat", borderwidth=0, padx=self._s(12), pady=self._s(10),
             highlightthickness=0,
         )
         log_scroll = ttk.Scrollbar(log_area, orient="vertical",
@@ -2803,14 +3058,18 @@ class BananaFlasherApp(tk.Tk):
         self.log_widget.pack(side="left", fill="both", expand=True)
 
         # ---- footer --------------------------------------------------------
-        tk.Label(
+        self.footer_lbl = tk.Label(
             self,
             text="⚠   Writing to a drive erases everything on it — double-check "
                  "the device above. BananaLinux and BananaOS are community "
                  "projects; this tool is unaffiliated with Anbernic or Retroid.",
-            bg=BG, fg=MUTED, font=(self._font_ui, 9), justify="left",
-            wraplength=800, anchor="w", padx=24, pady=8,
-        ).pack(fill="x", side="bottom", before=body)
+            bg=BG, fg=MUTED, font=self._font(self._font_ui, 9), justify="left",
+            wraplength=self._s(800), anchor="w", padx=self._s(24),
+            pady=self._s(8),
+        )
+        self.footer_lbl.pack(fill="x", side="bottom", before=body)
+        self._bind_wraplength(self.footer_lbl, self, 800,
+                              margin=self._s(48))
 
     # ------------------------------------------------------------------ utils
     def log(self, message: str) -> None:
@@ -3022,27 +3281,29 @@ class BananaFlasherApp(tk.Tk):
         dialog = tk.Toplevel(self)
         dialog.title("sudo password required")
         dialog.configure(background=SURFACE, highlightbackground=BORDER,
-                         highlightthickness=2)
+                         highlightthickness=self._s(2))
         dialog.transient(self)
         dialog.resizable(False, False)
         dialog.grab_set()
 
-        wrap = tk.Frame(dialog, bg=SURFACE, padx=22, pady=18)
+        wrap = tk.Frame(dialog, bg=SURFACE, padx=self._s(22), pady=self._s(18))
         wrap.pack(fill="both", expand=True)
 
         head = tk.Frame(wrap, bg=SURFACE)
         head.pack(fill="x")
         tk.Label(head, text="🔒", bg=SURFACE, fg=ACCENT,
-                 font=(self._font_ui, 14)).pack(side="left")
+                 font=self._font(self._font_ui, 14)).pack(side="left")
         tk.Label(head, text="ELEVATED RIGHTS REQUIRED", bg=SURFACE, fg=LABEL,
-                 font=self._font_px(9)).pack(side="left", padx=(10, 0))
+                 font=self._font_px(9)).pack(side="left",
+                                             padx=(self._s(10), 0))
 
         tk.Label(
             wrap,
             text="Wiping and writing raw block devices needs sudo.\n"
                  "Your password is used only to cache a sudo session.",
-            bg=SURFACE, fg=MUTED, font=(self._font_ui, 9), justify="left",
-        ).pack(anchor="w", pady=(8, 12))
+            bg=SURFACE, fg=MUTED, font=self._font(self._font_ui, 9),
+            justify="left",
+        ).pack(anchor="w", pady=(self._s(8), self._s(12)))
 
         entry_var = tk.StringVar()
         entry = ttk.Entry(wrap, textvariable=entry_var, show="•", width=38,
@@ -3061,10 +3322,10 @@ class BananaFlasherApp(tk.Tk):
             dialog.destroy()
 
         buttons = tk.Frame(wrap, bg=SURFACE)
-        buttons.pack(fill="x", pady=(16, 0))
+        buttons.pack(fill="x", pady=(self._s(16), 0))
         self._button(buttons, "Unlock", accept).pack(side="right")
         self._button(buttons, "Cancel", cancel,
-                     variant="ghost").pack(side="right", padx=(0, 8))
+                     variant="ghost").pack(side="right", padx=(0, self._s(8)))
         dialog.bind("<Return>", accept)
         dialog.bind("<Escape>", cancel)
 
@@ -3075,8 +3336,10 @@ class BananaFlasherApp(tk.Tk):
 
     def _center(self, window: tk.Toplevel) -> None:
         window.update_idletasks()
-        width = window.winfo_width() or window.winfo_reqwidth()
-        height = window.winfo_height() or window.winfo_reqheight()
+        w = window.winfo_width()
+        h = window.winfo_height()
+        width = w if w > 1 else window.winfo_reqwidth()
+        height = h if h > 1 else window.winfo_reqheight()
         x = self.winfo_rootx() + (self.winfo_width() - width) // 2
         y = self.winfo_rooty() + (self.winfo_height() - height) // 3
         window.geometry(f"+{max(x, 0)}+{max(y, 0)}")
