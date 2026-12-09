@@ -5,7 +5,7 @@
 [![Tests](https://github.com/jesussaves-dev/banana-linux-flasher/actions/workflows/tests.yml/badge.svg)](https://github.com/jesussaves-dev/banana-linux-flasher/actions/workflows/tests.yml)
 
 A small, dependency-free, cross-platform desktop app for flashing
-[BananaLinux](https://github.com/JorreFog/BananaLinux) and [Banana-Pocket](https://github.com/jesussaves-dev/Banana-Pocket) to a microSD card for the
+[BananaLinux](https://github.com/Bananalinux/BananaLinux) and [Banana-Pocket](https://github.com/jesussaves-dev/Banana-Pocket) to a microSD card for the
 **Anbernic RG DS**, **Anbernic RG DS Plus**, and **Retroid Pocket Classic**.
 
 It downloads the newest release straight from GitHub, safely wipes the card's
@@ -96,8 +96,8 @@ which are present on virtually every desktop distro. It is built by
 **Dynamic GitHub release integration**
 
 * Resolves the latest release and the correct asset for the selected model:
-  * `banana-rgds-plus.img.gz` → Anbernic RG DS Plus ([JorreFog/BananaLinux](https://github.com/JorreFog/BananaLinux))
-  * `banana-rgds.img.gz` → Anbernic RG DS ([JorreFog/BananaLinux](https://github.com/JorreFog/BananaLinux))
+  * `banana-rgds-plus.img.gz` → Anbernic RG DS Plus ([Bananalinux/BananaLinux](https://github.com/Bananalinux/BananaLinux))
+  * `banana-rgds.img.gz` → Anbernic RG DS ([Bananalinux/BananaLinux](https://github.com/Bananalinux/BananaLinux))
   * `banana-retroid-pocket-classic.img.gz` → Retroid Pocket Classic ([jesussaves-dev/Banana-Pocket](https://github.com/jesussaves-dev/Banana-Pocket))
 * Queries `…/releases/latest` first, then falls back to the release list
   (newest non-draft first) so it keeps working for **pre-release-only** repos —

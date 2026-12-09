@@ -96,7 +96,7 @@ def _hidden_run(cmd: list[str], timeout: int = 60, encoding: str = "utf-8",
 APP_NAME = "BananaLinux Flasher"
 APP_VERSION = "2.0.2"
 
-DEFAULT_REPO = "JorreFog/BananaLinux"
+DEFAULT_REPO = "Bananalinux/BananaLinux"
 GITHUB_REPO = DEFAULT_REPO
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_LIST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases"
@@ -113,8 +113,8 @@ MODELS = {
 
 # Friendly model name -> GitHub repository (owner/repo)
 MODEL_REPOS = {
-    "Anbernic RG DS Plus": "JorreFog/BananaLinux",
-    "Anbernic RG DS": "JorreFog/BananaLinux",
+    "Anbernic RG DS Plus": "Bananalinux/BananaLinux",
+    "Anbernic RG DS": "Bananalinux/BananaLinux",
     "Retroid Pocket Classic": "jesussaves-dev/Banana-Pocket",
 }
 
