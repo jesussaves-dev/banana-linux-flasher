@@ -26,11 +26,11 @@ class TestModelConfiguration(unittest.TestCase):
         )
         self.assertEqual(
             fb.MODEL_REPOS["Anbernic RG DS Plus"],
-            "JorreFog/BananaLinux",
+            "Bananalinux/BananaLinux",
         )
         self.assertEqual(
             fb.MODEL_REPOS["Anbernic RG DS"],
-            "JorreFog/BananaLinux",
+            "Bananalinux/BananaLinux",
         )
 
     def test_repo_for_model(self):
@@ -40,7 +40,7 @@ class TestModelConfiguration(unittest.TestCase):
         )
         self.assertEqual(
             fb.repo_for_model("Anbernic RG DS Plus"),
-            "JorreFog/BananaLinux",
+            "Bananalinux/BananaLinux",
         )
         self.assertEqual(
             fb.repo_for_model("Nonexistent Model"),
@@ -54,7 +54,7 @@ class TestModelConfiguration(unittest.TestCase):
         )
         self.assertEqual(
             fb.repo_for_asset("banana-rgds-plus.img.gz"),
-            "JorreFog/BananaLinux",
+            "Bananalinux/BananaLinux",
         )
         self.assertEqual(
             fb.repo_for_asset("unknown-asset.img.gz"),
@@ -147,7 +147,7 @@ class TestReleaseResolution(unittest.TestCase):
         resolved = fb.resolve_release_asset("banana-rgds-plus.img.gz")
         self.assertEqual(resolved["name"], "banana-rgds-plus.img.gz")
         self.assertEqual(resolved["tag"], "v0.5.0")
-        self.assertEqual(resolved["repo"], "JorreFog/BananaLinux")
+        self.assertEqual(resolved["repo"], "Bananalinux/BananaLinux")
         self.assertEqual(
             resolved["checksum"],
             "900177637ebcd466acf9c72ede0e5cbc2123fa3a4b8eb86cbe8c9bc33f097422",
