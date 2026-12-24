@@ -56,6 +56,7 @@ mkdir -p "$APPDIR/usr/bin" \
          "$APPDIR/usr/share/applications" \
          "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 install -m 0755 "$BIN" "$APPDIR/usr/bin/BananaLinuxFlasher"
+install -D -m 0644 "$ROOT/LICENSE" "$APPDIR/usr/share/doc/bananalinux-flasher/LICENSE"
 if [ -n "${APP_DIR:-}" ]; then
   install -D -m 0644 "$APP_DIR/THIRD-PARTY-NOTICES.txt" \
     "$APPDIR/usr/share/doc/bananalinux-flasher/THIRD-PARTY-NOTICES.txt"

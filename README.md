@@ -353,6 +353,19 @@ cannot be pointed at the system disk.
 
 ---
 
+## License
+
+Copyright (C) 2026 the BananaLinux Flasher authors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It comes without any warranty. See [LICENSE](LICENSE).
+
+The fonts in `docs/fonts/` keep their own licenses, which are next to them.
+
+---
+
 ## Support
 
 If you'd like to support the project, you can buy me a coffee on Ko-fi:
