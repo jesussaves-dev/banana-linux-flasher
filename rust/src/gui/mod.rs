@@ -465,13 +465,16 @@ impl App {
             self.ctx.input(|i| (i.viewport().native_pixels_per_point, i.viewport().monitor_size));
         let (Some(native), Some(monitor)) = (native, monitor) else { return };
         self.window_sized = true;
-        let screen = monitor * self.ctx.pixels_per_point();
+        let current = self.ctx.pixels_per_point();
+        let screen = monitor * current;
         let fixed = theme::scale_override(std::env::var("BANANA_UI_SCALE").ok().as_deref());
         let scale = theme::fit_scale(native, screen, fixed);
         let (size, min) = theme::window_size(scale, native, screen);
         self.ctx.set_zoom_factor(scale / native);
-        self.ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(min));
-        self.ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        // The new zoom starts with the next frame, these commands run before.
+        let zoom = scale / current;
+        self.ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(min * zoom));
+        self.ctx.send_viewport_cmd(ViewportCommand::InnerSize(size * zoom));
     }
 
     fn header(&self, ui: &mut Ui) {

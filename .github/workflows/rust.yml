@@ -96,10 +96,10 @@ jobs:
           sudo apt-get install -y xvfb xdotool libxkbcommon-x11-0
           xvfb-run -a bash -c '
             dist-rust/BananaLinuxFlasher & app=$!
-            timeout 60 xdotool search --sync --onlyvisible --name "BananaLinux Flasher"
-            found=$?
-            kill $app
-            exit $found'
+            timeout 60 xdotool search --sync --onlyvisible --name "BananaLinux Flasher" || exit 1
+            sleep 5
+            # Fails if the program has ended by itself.
+            kill $app'
 
       - name: Upload the AppImage
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -230,7 +230,11 @@ jobs:
           sudo BANANA_TEST_DEVICE="$disk" "$test" --ignored --exact \
             platform::macos::tests::flashes_a_ram_disk | tee ram.log
           grep -q "1 passed" ram.log
-          hdiutil detach "$disk"
+          # The program ejects the drive at the end, which removes a RAM disk.
+          if diskutil info "$disk"; then
+            echo "::error::$disk was not ejected"
+            exit 1
+          fi
 
       - name: Build the program
         run: |
@@ -243,6 +247,18 @@ jobs:
           sleep 10
           screencapture -x "$RUNNER_TEMP/window.png"
           ps -o rss=,time= -p $app
+          cat > "$RUNNER_TEMP/window.swift" <<'EOF'
+          import CoreGraphics
+          let app = Int(CommandLine.arguments[1])!
+          let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]]
+          let own = all.filter { $0["kCGWindowOwnerPID"] as? Int == app }
+          print(own)
+          let large = own.contains {
+            (($0["kCGWindowBounds"] as? [String: Any])?["Height"] as? Double ?? 0) > 400
+          }
+          if !large { fatalError("No window appeared") }
+          EOF
+          swift "$RUNNER_TEMP/window.swift" $app
           kill $app
 
       - name: Upload the screenshot

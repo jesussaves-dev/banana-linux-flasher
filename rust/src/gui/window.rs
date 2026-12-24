@@ -214,6 +214,13 @@ impl<A: App> ApplicationHandler<Repaint> for Runner<A> {
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, Repaint(at): Repaint) {
+        // While a window is moved or its menu is open, Windows runs a loop of
+        // its own that never reaches `about_to_wait` but does redraw.
+        if let Some(screen) = &self.screen
+            && self.due.is_some_and(|due| due.max(self.drawn + FRAME) + FRAME < Instant::now())
+        {
+            screen.window.request_redraw();
+        }
         self.schedule(at);
     }
 

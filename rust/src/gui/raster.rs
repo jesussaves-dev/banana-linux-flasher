@@ -30,7 +30,8 @@ fn centres(from: f32, to: f32, within: &Range<usize>) -> Range<usize> {
     // Float casts saturate, so nothing here can overflow.
     let start = ((from - 0.5).ceil().max(0.0) as usize).max(within.start);
     let end = ((to - 0.5).ceil().max(0.0) as usize).min(within.end);
-    start..end.max(start)
+    // An empty range must stay within the limits too.
+    start.min(end)..end
 }
 
 /// Blends a colour with premultiplied alpha, the way egui expects: in gamma
@@ -265,6 +266,16 @@ mod tests {
                 let inside = (2..6).contains(&(index % 8)) && index / 8 >= 4;
                 assert_eq!(*pixel, if inside { 0xff0000 } else { 0 }, "pixel {index}");
             }
+        }
+    }
+
+    #[test]
+    fn shapes_beyond_the_window_are_not_drawn() {
+        let renderer = renderer([1, 1], vec![Color32::WHITE], TextureOptions::LINEAR);
+        for (x, y) in [(20.0, 0.0), (-20.0, 0.0), (0.0, 20.0), (0.0, -20.0)] {
+            let mut mesh = Mesh::with_texture(ID);
+            mesh.add_colored_rect(rect(x, y, x + 9.0, y + 9.0), Color32::RED);
+            assert_eq!(paint(&renderer, 1.0, Rect::EVERYTHING, mesh), vec![0; 64]);
         }
     }
 
