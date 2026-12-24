@@ -4,6 +4,7 @@ version = "3.0.0-dev.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Flash BananaLinux and Banana Pocket images to a microSD card"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/Bananalinux/BananaLinuxFlasher"
 publish = false
 
@@ -16,17 +17,21 @@ required-features = ["gui"]
 default = ["gui"]
 # Without this feature only the storage, image and helper code is built. CI
 # uses that to type-check the privileged code for platforms it cannot link.
-gui = ["dep:eframe", "dep:rustls", "dep:ureq"]
+gui = ["dep:egui", "dep:egui-winit", "dep:png", "dep:rustls", "dep:softbuffer", "dep:ureq", "dep:winit"]
 
 [dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11", "wayland", "default_fonts"], optional = true }
+egui = { version = "0.38.1", default-features = false, optional = true }
+egui-winit = { version = "0.38.1", default-features = false, features = ["x11", "wayland"], optional = true }
 flate2 = "1.1"
+png = { version = "0.18", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"], optional = true }
 tempfile = "3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier", "win-system-proxy"], optional = true }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -42,6 +47,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",

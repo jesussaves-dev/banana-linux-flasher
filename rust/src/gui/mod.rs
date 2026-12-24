@@ -1,15 +1,17 @@
 //! The unprivileged user interface. It never touches a drive itself.
 
+mod raster;
 mod theme;
+mod window;
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, OnceLock};
 
-use eframe::egui::{
-    self, Align, Color32, ComboBox, Frame, Key, Layout, Margin, Modal, RichText, ScrollArea,
-    TextEdit, TextureHandle, TextureOptions, Ui, ViewportCommand, vec2,
+use egui::{
+    self, Align, Color32, ColorImage, ComboBox, Frame, IconData, Key, Layout, Margin, Modal,
+    RichText, ScrollArea, TextEdit, TextureHandle, TextureOptions, Ui, ViewportCommand, vec2,
 };
 
 use crate::device::{Device, preselect};
@@ -30,19 +32,17 @@ pub fn run() -> ExitCode {
         .with_inner_size(theme::WINDOW)
         .with_min_inner_size(theme::MIN_WINDOW)
         .with_clamp_size_to_monitor_size(true);
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON) {
-        viewport = viewport.with_icon(icon);
-    }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
-    let result = eframe::run_native(
-        APP_NAME,
-        options,
-        Box::new(|cc| {
-            let mut app = App::new(&cc.egui_ctx);
-            app.begin();
-            Ok(Box::new(app))
-        }),
-    );
+    let icon = decode(ICON);
+    viewport = viewport.with_icon(IconData {
+        width: icon.width() as u32,
+        height: icon.height() as u32,
+        rgba: icon.pixels().iter().flat_map(|p| p.to_srgba_unmultiplied()).collect(),
+    });
+    let result = window::run(viewport, |ctx| {
+        let mut app = App::new(ctx);
+        app.begin();
+        app
+    });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -50,6 +50,14 @@ pub fn run() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Decodes one of the embedded images, which are all 8-bit RGBA.
+fn decode(png: &[u8]) -> ColorImage {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+    let mut rgba = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut rgba).unwrap();
+    ColorImage::from_rgba_unmultiplied([info.width as usize, info.height as usize], &rgba)
 }
 
 #[cfg(not(windows))]
@@ -115,7 +123,7 @@ struct App {
     inbox: Receiver<Message>,
     send: Arc<dyn Fn(Message) + Send + Sync>,
     client: Arc<OnceLock<Arc<Client>>>,
-    sprite: Option<TextureHandle>,
+    sprite: TextureHandle,
     window_sized: bool,
 
     model: usize,
@@ -147,11 +155,7 @@ impl App {
         theme::install(ctx);
         let (sender, inbox) = channel();
         let repaint = ctx.clone();
-        let sprite = eframe::icon_data::from_png_bytes(SPRITE).ok().map(|image| {
-            let size = [image.width as usize, image.height as usize];
-            let image = egui::ColorImage::from_rgba_unmultiplied(size, &image.rgba);
-            ctx.load_texture("sprite", image, TextureOptions::NEAREST)
-        });
+        let sprite = ctx.load_texture("sprite", decode(SPRITE), TextureOptions::NEAREST);
         Self {
             ctx: ctx.clone(),
             inbox,
@@ -473,10 +477,8 @@ impl App {
     fn header(&self, ui: &mut Ui) {
         Frame::new().inner_margin(Margin::symmetric(24, 12)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                if let Some(sprite) = &self.sprite {
-                    ui.image((sprite.id(), sprite.resolution_vec2() * 3.0));
-                    ui.add_space(16.0);
-                }
+                ui.image((self.sprite.id(), self.sprite.resolution_vec2() * 3.0));
+                ui.add_space(16.0);
                 ui.vertical(|ui| {
                     ui.add_space(4.0);
                     let title = RichText::new(APP_NAME.to_uppercase()).font(theme::pixel(18.67));
@@ -714,21 +716,18 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+impl window::App for App {
+    fn frame(&mut self, ui: &mut Ui) {
         self.fit_window();
         while let Ok(message) = self.inbox.try_recv() {
             self.handle(message);
         }
-        if ctx.input(|i| i.viewport().close_requested()) {
+        if ui.input(|i| i.viewport().close_requested()) {
             self.close_requested();
         }
         if self.closing && self.idle() {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+            ui.send_viewport_cmd(ViewportCommand::Close);
         }
-    }
-
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.draw(ui);
     }
 }
@@ -844,7 +843,7 @@ fn ask_password(ctx: &egui::Context, rejected: bool, text: &mut String) -> Optio
 mod tests {
     use super::*;
     use crate::device::tests::card;
-    use eframe::egui::{Event, Modifiers, RawInput, Rect};
+    use egui::{Event, Modifiers, RawInput, Rect};
 
     fn app() -> App {
         let mut app = App::new(&egui::Context::default());

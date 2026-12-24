@@ -9,6 +9,7 @@ on:
       - "scripts/**"
       - "docs/**"
       - "BananaLinuxFlasher.manifest"
+      - "LICENSE"
       - ".github/workflows/rust.yml"
   pull_request:
     paths:
@@ -92,7 +93,7 @@ jobs:
       - name: Check that the GUI starts
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xdotool libgl1 libegl1 libgl1-mesa-dri libxkbcommon-x11-0
+          sudo apt-get install -y xvfb xdotool libxkbcommon-x11-0
           xvfb-run -a bash -c '
             dist-rust/BananaLinuxFlasher & app=$!
             timeout 60 xdotool search --sync --onlyvisible --name "BananaLinux Flasher"
@@ -159,8 +160,8 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # Hosted runners have no graphics driver with OpenGL 2. The program then
-      # has to say so in a message box, which has the same title.
+      # Hosted runners have no graphics driver. An error message would have the
+      # same title as the window, but the class of a dialog.
       - name: Check that the GUI starts
         shell: pwsh
         run: |
@@ -175,10 +176,26 @@ jobs:
           Add-Type -Namespace Win -Name Api -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int size);'
           $class = New-Object System.Text.StringBuilder 256
           [void][Win.Api]::GetClassName($app.MainWindowHandle, $class, 256)
+          Start-Sleep 5
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $screen = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $picture = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+          [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
+          $picture.Save("$env:RUNNER_TEMP\window.png")
+          $app.Refresh()
+          if ($app.HasExited) { throw "The program ended with $($app.ExitCode)" }
           $app | Stop-Process -Force
           Write-Host "Window: '$title', class '$class'"
           if ($title -notlike "*BananaLinux Flasher*") { throw "No window appeared" }
-          if ("$class" -eq "#32770") { Write-Host "::warning::Only the error message was shown; the GUI itself was not tested." }
+          if ("$class" -eq "#32770") { throw "Only an error message appeared" }
+
+      - name: Upload the screenshot
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-windows-screenshot
+          path: ${{ runner.temp }}/window.png
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Scan with Microsoft Defender
         shell: pwsh
@@ -219,3 +236,19 @@ jobs:
         run: |
           scripts/build_rust.sh
           dist-rust/BananaLinuxFlasher --version
+
+      - name: Check that the GUI starts
+        run: |
+          dist-rust/BananaLinuxFlasher & app=$!
+          sleep 10
+          screencapture -x "$RUNNER_TEMP/window.png"
+          ps -o rss=,time= -p $app
+          kill $app
+
+      - name: Upload the screenshot
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-macos-screenshot
+          path: ${{ runner.temp }}/window.png
+          if-no-files-found: error
+          retention-days: 14

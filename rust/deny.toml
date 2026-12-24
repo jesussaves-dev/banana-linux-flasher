@@ -13,7 +13,7 @@ yanked = "deny"
 unmaintained = "all"
 
 [licenses]
-# Permissive licences only; all of them allow distribution with a notice.
+# Permissive licences only; all of them can be combined with the GPL version 3.
 allow = [
     "0BSD",
     "Apache-2.0",
@@ -25,13 +25,10 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
-# This package: its licence is for the project owner to choose.
-private = { ignore = true }
 
 [[licenses.exceptions]]
-# The bundled Ubuntu, Hack and icon fonts.
-crate = "epaint_default_fonts"
-allow = ["OFL-1.1", "Ubuntu-font-1.0"]
+crate = "bananalinux-flasher"
+allow = ["GPL-3.0-or-later"]
 
 [bans]
 multiple-versions = "allow"

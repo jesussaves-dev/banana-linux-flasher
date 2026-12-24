@@ -39,6 +39,8 @@ SOFTWARE.
 EOF
 }
 
+section "Font: Hack (MIT and Bitstream Vera)"
+cat "$ROOT/docs/fonts/LICENSE-Hack.txt"
 for file in "$ROOT"/docs/fonts/OFL-*.txt; do
   section "Font: $(basename "$file" .txt | sed 's/^OFL-//') (OFL-1.1)"
   cat "$file"

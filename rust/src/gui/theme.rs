@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{
+use egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId,
     Frame, Margin, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
     pos2, vec2,
@@ -47,9 +47,15 @@ pub fn strong(size: f32) -> FontId {
 }
 
 pub fn install(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-    let fallback = fonts.families[&FontFamily::Proportional].clone();
+    // Also supplies the characters that the other fonts do not have.
+    const FALLBACK: &str = "Hack";
+    let mut fonts = FontDefinitions::empty();
     for (name, family, data) in [
+        (
+            FALLBACK,
+            FontFamily::Monospace,
+            &include_bytes!("../../../docs/fonts/Hack-Regular.ttf")[..],
+        ),
         (
             "Chakra Petch",
             FontFamily::Proportional,
@@ -67,9 +73,7 @@ pub fn install(ctx: &egui::Context) {
         ),
     ] {
         fonts.font_data.insert(name.into(), Arc::new(FontData::from_static(data)));
-        let mut chain = vec![name.to_owned()];
-        chain.extend_from_slice(&fallback);
-        fonts.families.insert(family, chain);
+        fonts.families.insert(family, vec![name.into(), FALLBACK.into()]);
     }
     ctx.set_fonts(fonts);
     ctx.set_theme(egui::Theme::Dark);
