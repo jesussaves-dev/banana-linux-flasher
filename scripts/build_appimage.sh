@@ -8,7 +8,7 @@
 # Requirements:
 #   * python3 with Tkinter and PyInstaller installed (or PYTHON=... to point at
 #     an interpreter that has them)
-#   * curl or wget, and network access to fetch appimagetool on first run
+#   * curl or wget, and network access to fetch the pinned appimagetool
 #
 # Produces: <OUTPUT_DIR>/BananaLinuxFlasher-<VERSION>-<arch>.AppImage
 set -euo pipefail
@@ -72,21 +72,39 @@ exec "$HERE/usr/bin/BananaLinuxFlasher" "$@"
 EOF
 chmod +x "$APPDIR/AppRun"
 
-echo "==> Fetching appimagetool"
-APPIMAGETOOL="${APPIMAGETOOL:-$WORK/appimagetool-$APPIMAGE_ARCH.AppImage}"
-if [ ! -x "$APPIMAGETOOL" ]; then
-  URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$APPIMAGE_ARCH.AppImage"
+echo "==> Fetching appimagetool and the AppImage runtime"
+case "$APPIMAGE_ARCH" in
+  x86_64)
+    TOOL_SHA256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+    RUNTIME_SHA256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d ;;
+  aarch64)
+    TOOL_SHA256=f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
+    RUNTIME_SHA256=00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444 ;;
+  *) echo "error: no pinned appimagetool for $APPIMAGE_ARCH" >&2; exit 1 ;;
+esac
+
+# fetch URL FILE SHA256
+fetch() {
   if command -v curl >/dev/null 2>&1; then
-    curl -fL --retry 3 -o "$APPIMAGETOOL" "$URL"
+    curl -fL --retry 3 -o "$2" "$1"
   else
-    wget -O "$APPIMAGETOOL" "$URL"
+    wget -O "$2" "$1"
   fi
-  chmod +x "$APPIMAGETOOL"
-fi
+  echo "$3  $2" | sha256sum -c -
+}
+
+APPIMAGETOOL="$WORK/appimagetool"
+RUNTIME="$WORK/runtime"
+fetch "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-$APPIMAGE_ARCH.AppImage" \
+  "$APPIMAGETOOL" "$TOOL_SHA256"
+fetch "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$APPIMAGE_ARCH" \
+  "$RUNTIME" "$RUNTIME_SHA256"
+chmod +x "$APPIMAGETOOL"
 
 echo "==> Building AppImage"
 mkdir -p "$OUTDIR"
 OUT="$OUTDIR/BananaLinuxFlasher-$VERSION-$APPIMAGE_ARCH.AppImage"
 # --appimage-extract-and-run avoids needing FUSE (works in containers/CI too).
-ARCH="$APPIMAGE_ARCH" "$APPIMAGETOOL" --appimage-extract-and-run "$APPDIR" "$OUT"
+ARCH="$APPIMAGE_ARCH" "$APPIMAGETOOL" --appimage-extract-and-run \
+  --runtime-file "$RUNTIME" "$APPDIR" "$OUT"
 echo "==> Wrote $OUT"

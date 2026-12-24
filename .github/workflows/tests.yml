@@ -1,11 +1,14 @@
 name: Tests
 
-# The Windows flashing path can't run on Linux directly, but its logic is
-# covered by tests that fake the kernel32 / PowerShell boundary. Run them on
-# every push and pull request so regressions are caught without a Windows box.
+# The Windows flashing logic is covered on Linux by tests that fake the
+# kernel32 boundary; the same unit tests also run on Windows. The real Win32
+# calls are exercised by build-exe.yml, against a virtual disk.
 on:
   push:
+    branches:
+      - "**"
   pull_request:
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -14,11 +17,13 @@ permissions:
 jobs:
   test:
     name: Unit tests (Linux)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # flash_banana.py imports Tkinter at module load, so use the runner's
       # system Python and install the matching Tk binding (no other deps).
@@ -41,3 +46,21 @@ jobs:
           if grep -q "skipped" dpi.log; then
             echo "Tk layout tests were skipped"; exit 1
           fi
+
+  test-windows:
+    name: Unit tests (Windows)
+    runs-on: windows-2025
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.10"
+
+      - name: Run the Windows tests
+        run: python -m unittest tests.test_windows_flash tests.test_windows_elevation tests.test_models -v

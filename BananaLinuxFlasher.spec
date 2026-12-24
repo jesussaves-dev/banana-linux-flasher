@@ -12,19 +12,12 @@ Build it with:
 
 The resulting binary lives at ``dist/BananaLinuxFlasher.exe``.
 
-Antivirus false positives
--------------------------
-Unsigned PyInstaller one-file executables are frequently flagged by Windows
-Defender and other engines because malware uses the same packer. This spec
-avoids the most common triggers:
-
-* UPX compression is disabled (UPX-packed binaries are the #1 heuristic hit).
-* A proper Windows version resource (company/product/description/version) is
-  embedded; executables with no metadata score as more suspicious.
-* CI builds PyInstaller's bootloader from source (see build-exe.yml) so the
-  binary does not share the exact bootloader bytes that malware samples use.
-
-The only complete fix is Authenticode code signing.
+Antivirus detections
+--------------------
+The executable is unsigned and unpacks itself on start, which reputation and
+machine-learning engines often report. Nothing here hides what the program is:
+UPX is off, a version resource is embedded, and CI builds the bootloader from
+PyInstaller's hash-pinned source. The proper fix is Authenticode code signing.
 """
 
 import os
@@ -145,7 +138,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=False,                # UPX packing is a major antivirus trigger
+    upx=False,                # ship the plain, inspectable binary
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,            # --noconsole: no background terminal window

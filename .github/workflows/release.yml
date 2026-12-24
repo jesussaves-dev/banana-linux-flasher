@@ -1,0 +1,55 @@
+name: Release
+
+# A `v*` tag runs the tests and both builds. Only when all of them pass does
+# the publish job (the only one that may write to the repository) create a
+# DRAFT release. A maintainer scans those exact files, then publishes it.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+  windows:
+    uses: ./.github/workflows/build-exe.yml
+  linux:
+    uses: ./.github/workflows/build-appimage.yml
+
+  draft:
+    name: Create draft release
+    needs: [tests, windows, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Create the draft release with checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^APP_VERSION = "\([^"]*\)".*/\1/p' flash_banana.py)
+          [ "v$version" = "$TAG" ] || { echo "tag $TAG != app version $version"; exit 1; }
+          awk -v v="$version" '/^## /{p=($2==v)} p && !/^## /' CHANGELOG.md > notes.md
+          [ -s notes.md ] || { echo "no CHANGELOG entry for $version"; exit 1; }
+          cd release
+          sha256sum -c BananaLinuxFlasher.exe.sha256
+          sha256sum BananaLinuxFlasher.exe ./*.AppImage | sed 's# \./# #' | tee SHA256SUMS
+          gh release create "$TAG" --draft --verify-tag --title "$TAG" \
+            --notes-file ../notes.md \
+            BananaLinuxFlasher.exe BananaLinuxFlasher.exe.sha256 ./*.AppImage SHA256SUMS
