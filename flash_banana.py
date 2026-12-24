@@ -60,11 +60,24 @@ IS_LINUX = sys.platform.startswith("linux")
 
 DEVNULL = subprocess.DEVNULL
 
-# Windows: console tools (powershell, diskpart, mountvol) launched from a
-# windowed (--noconsole) build would each flash a black console window. That
-# looks alarming to users and "hidden console child processes" is a classic
-# antivirus heuristic, so every such child is started with CREATE_NO_WINDOW.
+# Windows: console tools (diskpart, mountvol, sc) launched from a windowed
+# (--noconsole) build would each flash a black console window, so they are
+# started with CREATE_NO_WINDOW. Their output goes to the app's log.
 CREATE_NO_WINDOW = 0x08000000
+
+
+def _system32(tool: str) -> str:
+    """
+    Absolute path of a Windows system tool.
+
+    A bare name is searched for next to our own executable first -- usually
+    the Downloads folder -- so a planted ``diskpart.exe`` would run elevated.
+    """
+    import ctypes
+    buffer = ctypes.create_unicode_buffer(260)
+    if not ctypes.windll.kernel32.GetSystemDirectoryW(buffer, len(buffer)):
+        raise FlasherError("Could not locate the Windows system folder.")
+    return os.path.join(buffer.value, tool)
 
 
 def _hidden_run(cmd: list[str], timeout: int = 60, encoding: str = "utf-8",
@@ -94,7 +107,7 @@ def _hidden_run(cmd: list[str], timeout: int = 60, encoding: str = "utf-8",
 #  Application / release constants
 # ---------------------------------------------------------------------------
 APP_NAME = "BananaLinux Flasher"
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.0.3"
 
 DEFAULT_REPO = "Bananalinux/BananaLinux"
 GITHUB_REPO = DEFAULT_REPO
@@ -1077,6 +1090,15 @@ def _linux_protected_disks() -> set[str]:
     return protected
 
 
+def _linux_is_sd_card(name: str) -> bool:
+    """SD card in a built-in slot; the kernel never flags those removable."""
+    try:
+        with open(os.path.join(SYS_CLASS_BLOCK, name, "device", "type")) as fh:
+            return fh.read().strip() == "SD"        # soldered eMMC says "MMC"
+    except OSError:
+        return False
+
+
 def _list_devices_linux() -> list[dict]:
     devices: list[dict] = []
     system_disks = _linux_protected_disks()
@@ -1101,7 +1123,8 @@ def _list_devices_linux() -> list[dict]:
             size = int(block.get("size") or 0)
             model = (block.get("model") or "").strip()
             tran = (block.get("tran") or "").strip().upper()
-            removable = block.get("rm") is True or block.get("rm") == "1"
+            removable = (block.get("rm") is True or block.get("rm") == "1"
+                         or _linux_is_sd_card(name))
             protected = name in system_disks
 
             label = f"/dev/{name}"
@@ -1140,10 +1163,10 @@ def _list_devices_linux() -> list[dict]:
                     size = int(fh.read().strip()) * 512
             except Exception:
                 size = 0
-            removable = False
+            removable = _linux_is_sd_card(name)
             try:
                 with open(os.path.join(base, "removable")) as fh:
-                    removable = fh.read().strip() == "1"
+                    removable = removable or fh.read().strip() == "1"
             except Exception:
                 pass
             model = ""
@@ -1182,8 +1205,27 @@ def _list_devices_linux() -> list[dict]:
 
 
 # -- macOS ------------------------------------------------------------------
+def _macos_boot_disks() -> set[str]:
+    """Whole disks holding the running macOS (which may be external)."""
+    try:
+        info = plistlib.loads(subprocess.check_output(
+            ["diskutil", "info", "-plist", "/"], stderr=DEVNULL))
+    except Exception as exc:
+        raise FlasherError("Could not determine the startup disk.") from exc
+    # "/" lives on a synthesized APFS disk; its physical stores are the media.
+    nodes = [info.get("ParentWholeDisk")]
+    nodes += [store.get("APFSPhysicalStore")
+              for store in info.get("APFSPhysicalStores") or []]
+    disks = {match.group(0) for node in nodes
+             if (match := re.match(r"disk\d+", node or ""))}
+    if not disks:
+        raise FlasherError("Could not determine the startup disk.")
+    return disks
+
+
 def _list_devices_macos() -> list[dict]:
     devices: list[dict] = []
+    boot_disks = _macos_boot_disks()
     try:
         raw = subprocess.check_output(
             ["diskutil", "list", "-plist"], stderr=DEVNULL
@@ -1208,8 +1250,8 @@ def _list_devices_macos() -> list[dict]:
         mounted = bool(info.get("Mounted"))
         name = info.get("MediaName") or info.get("DeviceNode") or disk
 
-        # Never allow the internal boot disk.
-        protected = internal and not removable
+        # Never allow an internal disk or the one macOS is running from.
+        protected = (internal and not removable) or disk in boot_disks
 
         label = f"{node}  —  {format_bytes(size)}"
         if name:
@@ -1238,60 +1280,121 @@ def _list_devices_macos() -> list[dict]:
 
 
 # -- Windows ----------------------------------------------------------------
-def _windows_system_disk_number() -> int | None:
-    """Disk number that currently holds the running Windows installation."""
-    script = (
-        "$d = Get-Partition -DriveLetter ($env:SystemDrive[0]) -ErrorAction Stop;"
-        "$d.DiskNumber"
-    )
+# These control codes need no access rights, so listing drives works from the
+# unprivileged GUI as well as from the elevated helper.
+IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS = 0x00560000
+IOCTL_DISK_GET_DRIVE_GEOMETRY_EX = 0x000700A0
+IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400
+WIN_MAX_DRIVES = 128
+WIN_BUS_NAMES = {1: "SCSI", 3: "ATA", 7: "USB", 8: "RAID", 10: "SAS",
+                 11: "SATA", 12: "SD", 13: "MMC", 14: "Virtual",
+                 15: "Virtual", 17: "NVMe"}
+
+
+def _windows_query(path: str, code: int, request: bytes = b"") -> bytes | None:
+    """Send a read-only control code to a device; None when it is refused."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+    ]
+    kernel32.DeviceIoControl.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    # Access 0 = query only; share read|write; OPEN_EXISTING.
+    handle = kernel32.CreateFileW(path, 0, 3, None, 3, 0, None)
+    if handle is None or handle == ctypes.c_void_p(-1).value:
+        return None
     try:
-        out = _powershell(script, timeout=30).stdout.strip()
-        return int(out.splitlines()[0])
-    except Exception:
-        return 0  # Conservative fallback: disk 0 is almost always the OS disk.
+        out = ctypes.create_string_buffer(4096)
+        returned = wintypes.DWORD(0)
+        if not kernel32.DeviceIoControl(
+                handle, code, request or None, len(request),
+                out, len(out), ctypes.byref(returned), None):
+            return None
+        return out.raw[:returned.value]
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _windows_volume_disks(volume: str) -> set[int]:
+    """Physical drive numbers `volume` lives on (several when spanned)."""
+    data = _windows_query(volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS)
+    if not data or len(data) < 8:
+        return set()
+    # VOLUME_DISK_EXTENTS: DWORD count, padding, then 24-byte DISK_EXTENTs.
+    count = struct.unpack_from("<I", data)[0]
+    return {struct.unpack_from("<I", data, 8 + 24 * i)[0] for i in range(count)}
+
+
+def _windows_system_disks() -> set[int]:
+    """Drive numbers holding Windows itself and its boot partition."""
+    import winreg
+
+    disks = _windows_volume_disks("\\\\.\\" + _system32("")[:2])
+    if not disks:
+        # Never guess: a wrong answer would offer the OS disk for erasing.
+        raise FlasherError(
+            "Could not determine which drive Windows is running from, so no "
+            "drive can be offered safely.")
+    try:
+        # The EFI/boot partition may be on a different disk than C:.
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\Setup") as key:
+            boot = winreg.QueryValueEx(key, "SystemPartition")[0]
+        disks |= _windows_volume_disks("\\\\?\\GLOBALROOT" + boot)
+    except OSError:
+        pass
+    return disks
+
+
+def _windows_drive_info(index: int) -> dict | None:
+    """Size, model and bus of one drive; None when absent or without media."""
+    path = rf"\\.\PhysicalDrive{index}"
+    geometry = _windows_query(path, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX)
+    if not geometry or len(geometry) < 32:
+        return None
+    # STORAGE_PROPERTY_QUERY for StorageDeviceProperty / PropertyStandardQuery.
+    desc = _windows_query(path, IOCTL_STORAGE_QUERY_PROPERTY, bytes(12)) or b""
+    if len(desc) < 32:
+        desc = bytes(32)
+    vendor, product, _revision, serial, bus = struct.unpack_from("<5I", desc, 12)
+
+    def text(offset: int) -> str:
+        if not offset or offset >= len(desc):
+            return ""
+        raw = desc[offset:].split(b"\0", 1)[0]
+        return raw.decode("ascii", errors="replace").strip()
+
+    return {
+        "size": struct.unpack_from("<q", geometry, 24)[0],
+        "model": f"{text(vendor)} {text(product)}".strip(),
+        "serial": text(serial),
+        "interface": WIN_BUS_NAMES.get(bus, ""),
+        "removable": bool(desc[10]) or bus in (7, 12),    # USB, SD
+    }
 
 
 def _list_devices_windows() -> list[dict]:
     devices: list[dict] = []
-    system_disk = _windows_system_disk_number()
+    system_disks = _windows_system_disks()
 
-    script = (
-        "Get-CimInstance Win32_DiskDrive | "
-        "Select-Object Index,Model,Size,InterfaceType,MediaType | "
-        "ConvertTo-Json -Compress"
-    )
-    records: list[dict] = []
-    try:
-        out = _powershell(script, timeout=45).stdout.strip()
-        if out:
-            parsed = json.loads(out)
-            records = parsed if isinstance(parsed, list) else [parsed]
-    except Exception:
-        records = []
-
-    if not records:
-        # Blind fallback: probe the 16 conventional physical drive handles.
-        for index in range(16):
-            device = _device(
-                path=rf"\\.\PhysicalDrive{index}",
-                raw=rf"\\.\PhysicalDrive{index}",
-                label=rf"\\.\PhysicalDrive{index}  (device handle)",
-                size=0,
-                removable=False,
-                protected=(index == system_disk),
-            )
-            device["index"] = index
-            devices.append(device)
-        return devices
-
-    for rec in records:
-        index = int(rec.get("Index") or 0)
-        size = int(rec.get("Size") or 0)
-        model = (rec.get("Model") or "").strip()
-        interface = (rec.get("InterfaceType") or "").strip()
-        media = (rec.get("MediaType") or "").strip()
-        removable = ("removable" in media.lower()) or (interface.upper() == "USB")
-        protected = index == system_disk
+    for index in range(WIN_MAX_DRIVES):
+        info = _windows_drive_info(index)
+        if info is None:
+            continue
+        size = info["size"]
+        model = info["model"]
+        interface = info["interface"]
+        removable = info["removable"]
+        protected = index in system_disks
 
         label = rf"\\.\PhysicalDrive{index}"
         if size:
@@ -1310,7 +1413,7 @@ def _list_devices_windows() -> list[dict]:
             size=size,
             removable=removable,
             protected=protected,
-            detail=f"{model} {interface}".strip(),
+            detail=f"{model} {interface} {info['serial']}".strip(),
         )
         device["index"] = index
         devices.append(device)
@@ -1330,7 +1433,10 @@ def _run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
     except FileNotFoundError as exc:
         raise FlasherError(f"Required tool not found: {cmd[0]}") from exc
     except subprocess.CalledProcessError as exc:
-        stderr = (exc.stderr or b"").decode(errors="replace").strip()
+        stderr = exc.stderr or ""
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode(errors="replace")
+        stderr = stderr.strip()
         raise FlasherError(
             f"Command failed ({cmd[0]}, exit {exc.returncode})."
             + (f"\n{stderr}" if stderr else "")
@@ -1426,7 +1532,7 @@ def _wipe_windows(device: dict, log) -> None:
         try:
             # diskpart prints in the console's OEM code page.
             proc = _hidden_run(
-                ["diskpart", "/s", path],
+                [_system32("diskpart.exe"), "/s", path],
                 timeout=300,
                 encoding="oem" if IS_WINDOWS else "utf-8",
                 merge_stderr=True,
@@ -1456,53 +1562,62 @@ def _wipe_windows(device: dict, log) -> None:
 SHELL_HW_SERVICE = "ShellHWDetection"
 
 
-def _powershell(script: str, timeout: int = 60) -> subprocess.CompletedProcess:
-    """Run a PowerShell snippet (hidden window), returning UTF-8 decoded stdout."""
-    script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " + script
-    return _hidden_run(
-        ["powershell", "-NoLogo", "-NoProfile", "-NonInteractive",
-         "-Command", script],
-        timeout=timeout,
-    )
+SERVICE_STOPPED, SERVICE_RUNNING = 1, 4
+
+
+def _parse_service_state(output: str) -> int | None:
+    """State number from `sc query`, e.g. ``STATE : 4  RUNNING``."""
+    match = re.search(r":\s+([1-7])\s+[A-Z_]+", output)
+    return int(match.group(1)) if match else None
+
+
+def _shell_hw_detection_state() -> int | None:
+    return _parse_service_state(
+        _hidden_run([_system32("sc.exe"), "query", SHELL_HW_SERVICE]).stdout)
 
 
 def _shell_hw_detection_running() -> bool:
     try:
-        proc = _powershell(
-            f"(Get-Service -Name '{SHELL_HW_SERVICE}' -ErrorAction Stop).Status"
-        )
-        return proc.stdout.strip().lower() == "running"
+        return _shell_hw_detection_state() == SERVICE_RUNNING
     except Exception:
         return False
 
 
 def _set_shell_hw_detection(running: bool) -> bool:
-    verb = "Start-Service" if running else "Stop-Service -Force"
+    wanted = SERVICE_RUNNING if running else SERVICE_STOPPED
     try:
-        proc = _powershell(f"{verb} -Name '{SHELL_HW_SERVICE}' -ErrorAction Stop")
-        return proc.returncode == 0
+        # sc.exe only sends the request, and a service that is still stopping
+        # refuses a start, so repeat it until the service has followed.
+        deadline = time.monotonic() + 10
+        while _shell_hw_detection_state() != wanted:
+            if time.monotonic() >= deadline:
+                return False
+            _hidden_run([_system32("sc.exe"), "start" if running else "stop",
+                         SHELL_HW_SERVICE])
+            time.sleep(0.25)
+        return True
     except Exception:
         return False
 
 
 def _automount_enabled() -> bool:
     """True when Windows is configured to automatically mount new volumes."""
+    import winreg
     try:
-        proc = _powershell(
-            "(Get-ItemProperty -Path "
-            "'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\MountMgr' "
-            "-Name NoAutoMount -ErrorAction Stop).NoAutoMount"
-        )
-        return proc.stdout.strip() != "1"
-    except Exception:
-        # Unknown -- assume the Windows default (enabled) so we restore it.
+        with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Services\MountMgr") as key:
+            return winreg.QueryValueEx(key, "NoAutoMount")[0] != 1
+    except OSError:
+        # Value absent: the Windows default (enabled).
         return True
 
 
 def _set_automount(enabled: bool) -> bool:
     """Enable ('/E') or disable ('/N') automatic mounting of new volumes."""
     try:
-        proc = _hidden_run(["mountvol", "/E" if enabled else "/N"], timeout=60)
+        proc = _hidden_run([_system32("mountvol.exe"),
+                            "/E" if enabled else "/N"], timeout=60)
         return proc.returncode == 0
     except Exception:
         return False
@@ -1535,8 +1650,10 @@ class WindowsRawAccessGuard:
             self._log("  (automatic volume mounting already disabled)")
 
         if _shell_hw_detection_running():
+            # Restart it on exit even if it did not stop in time: the stop
+            # request may still take effect during the write.
+            self._stopped_service = True
             if _set_shell_hw_detection(False):
-                self._stopped_service = True
                 self._log("  (paused Shell Hardware Detection)")
             else:
                 self._log("  (could not pause Shell Hardware Detection)")
@@ -1550,7 +1667,8 @@ class WindowsRawAccessGuard:
         if self._disabled_automount:
             if not _set_automount(True):
                 self._log("  WARNING: could not re-enable automatic volume "
-                          "mounting; it resets on reboot.")
+                          "mounting. Run 'mountvol /E' from an Administrator "
+                          "command prompt to restore it.")
         return False
 
 
@@ -1868,13 +1986,16 @@ def _flash_windows(image_path, device, total, progress, cancel, log) -> int:
     FILE_SHARE_READ = 0x00000001
     FILE_SHARE_WRITE = 0x00000002
     OPEN_EXISTING = 3
-    IOCTL_DISK_UPDATE_PROPERTIES = 0x00070100
+    IOCTL_DISK_UPDATE_PROPERTIES = 0x00070140
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
     # Win32 error codes that are worth retrying rather than aborting on.
     ERROR_ACCESS_DENIED = 5
     ERROR_NOT_READY = 21
     ERROR_SEM_TIMEOUT = 121
+    # FlushFileBuffers on a driver that has no cache to flush.
+    ERROR_INVALID_FUNCTION = 1
+    ERROR_NOT_SUPPORTED = 50
 
     kernel32.CreateFileW.restype = wintypes.HANDLE
     kernel32.CreateFileW.argtypes = [
@@ -2006,7 +2127,12 @@ def _flash_windows(image_path, device, total, progress, cancel, log) -> int:
 
         log("Flushing write buffers to the card ...")
         if not kernel32.FlushFileBuffers(handle):
-            log("  (FlushFileBuffers reported an issue, continuing)")
+            err = ctypes.get_last_error()
+            if err not in (ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED):
+                raise FlasherError(
+                    f"The card did not confirm the final write (Windows error "
+                    f"{err}). Its contents are incomplete; flash it again."
+                )
 
         returned = wintypes.DWORD(0)
         kernel32.DeviceIoControl(
@@ -2210,6 +2336,10 @@ def _privileged_write_main(request_path: str) -> int:
         if not os.path.isfile(image_path):
             log(f"Image file is missing: {image_path}")
             return finish(False, error="The downloaded image file is missing.")
+        # The request is only a file: look at the real drive again before
+        # erasing it, and use what Windows reports now.
+        device = revalidate_device(device)
+        check_image_fits(total, device)
 
         log(f"Elevated helper started (PhysicalDrive{device.get('index')}).")
         emit({"kind": "status", "message": "Wiping target drive ..."})
@@ -2254,13 +2384,14 @@ def _share_workdir_with_admins(path: str, log) -> None:
         return
     grants = ["*S-1-5-32-544:(OI)(CI)F"]          # BUILTIN\\Administrators
     try:
-        out = _hidden_run(["whoami", "/user", "/fo", "csv", "/nh"]).stdout
+        out = _hidden_run([_system32("whoami.exe"),
+                           "/user", "/fo", "csv", "/nh"]).stdout
         sid = out.strip().split(",")[-1].strip().strip('"')
         if sid.startswith("S-1-"):
             grants.append(f"*{sid}:(OI)(CI)F")
     except Exception:
         pass
-    cmd = ["icacls", path]
+    cmd = [_system32("icacls.exe"), path]
     for grant in grants:
         cmd += ["/grant", grant]
     cmd += ["/T", "/Q"]
@@ -3098,9 +3229,17 @@ class BananaFlasherApp(tk.Tk):
         values = [d["label"] for d in self.devices]
         self.device_combo.configure(values=values)
         if values and self.device_var.get() not in values:
-            # Prefer the first non-protected device.
-            default = next((d["label"] for d in self.devices if not d["protected"]), values[0])
-            self.device_var.set(default)
+            # The selected drive is the one that gets erased, so never guess
+            # between several (e.g. a card and a USB backup drive).
+            cards = [d["label"] for d in self.devices
+                     if d["removable"] and not d["protected"]]
+            self.device_var.set(cards[0] if len(cards) == 1 else "")
+            if not cards:
+                self.log("No removable drive detected. Insert your microSD "
+                         "card and press Refresh.")
+            elif len(cards) > 1:
+                self.log("Several removable drives detected. Select your "
+                         "microSD card from the list.")
         elif not values:
             self.device_var.set("")
             self.log("No physical drives detected. Insert your microSD card and press Refresh.")
@@ -3217,7 +3356,11 @@ class BananaFlasherApp(tk.Tk):
             checksum_line = ("\n⚠ This release publishes no checksum, so the "
                              "download cannot be verified.\n")
         repo = release.get("repo") or repo_for_model(model)
+        fixed_line = "" if device["removable"] else (
+            "⚠ This does NOT look like a memory card. It may be an internal "
+            "drive of this computer.\n\n")
         message = (
+            f"{fixed_line}"
             f"You are about to ERASE and overwrite:\n\n"
             f"    {device['path']}\n"
             f"    {device['label']}\n"

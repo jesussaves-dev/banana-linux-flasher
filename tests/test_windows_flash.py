@@ -3,7 +3,7 @@
 Linux-runnable tests for the Windows-specific flashing code.
 
 The Windows write path talks to ``kernel32`` through ``ctypes`` and to
-``mountvol`` / PowerShell for the auto-mount guard. None of that exists on
+``mountvol`` / ``sc`` for the auto-mount guard. None of that exists on
 Linux, so these tests replace those boundaries with in-memory fakes and then
 exercise the *logic* that is easy to get wrong:
 
@@ -11,8 +11,8 @@ exercise the *logic* that is easy to get wrong:
   * the retry-on-transient-error behaviour (Windows error 5 etc.),
   * the auto-mount guard's disable + always-restore contract.
 
-They do NOT prove that the real Win32 calls are correct -- only Wine or a real
-Windows machine can do that -- but they catch logic regressions on any OS.
+They do NOT prove that the real Win32 calls are correct -- windows_vhd_flash.py
+does that in CI -- but they catch logic regressions on any OS.
 
 Run with either::
 
@@ -22,9 +22,12 @@ Run with either::
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import gzip
 import os
+import struct
+import sys
 import tempfile
 import threading
 import types
@@ -47,6 +50,7 @@ class FakeDiskState:
         self.error = 0              # what ctypes.get_last_error() should report
         self.seeks = []
         self.write_calls = 0
+        self.flush_error = 0        # non-zero: FlushFileBuffers fails with it
 
 
 def make_fake_kernel32(state: FakeDiskState):
@@ -89,6 +93,10 @@ def make_fake_kernel32(state: FakeDiskState):
     def always_ok(handle):
         return 1
 
+    def flush(handle):
+        state.error = state.flush_error
+        return int(not state.flush_error)
+
     def find_first_volume(buffer, size):
         return ctypes.c_void_p(-1).value  # INVALID_HANDLE_VALUE: no volumes
 
@@ -100,7 +108,7 @@ def make_fake_kernel32(state: FakeDiskState):
         WriteFile=write_file,
         SetFilePointerEx=set_pointer,
         DeviceIoControl=device_io,
-        FlushFileBuffers=always_ok,
+        FlushFileBuffers=flush,
         CloseHandle=always_ok,
         FindFirstVolumeW=find_first_volume,
         FindNextVolumeW=find_next_volume,
@@ -196,6 +204,86 @@ class FlashWindowsWriteTests(unittest.TestCase):
             self._run(state)
         self.assertIn("Windows error 5", str(ctx.exception))
 
+    def test_failed_final_flush_is_not_reported_as_success(self):
+        state = FakeDiskState()
+        state.flush_error = 1117            # ERROR_IO_DEVICE
+        with self.assertRaises(fb.FlasherError) as ctx:
+            self._run(state)
+        self.assertIn("1117", str(ctx.exception))
+
+    def test_drive_without_a_cache_to_flush_still_succeeds(self):
+        state = FakeDiskState()
+        state.flush_error = 1               # ERROR_INVALID_FUNCTION
+        self.assertEqual(self._run(state), len(self.content))
+
+
+# ---------------------------------------------------------------------------
+#  Drive enumeration
+# ---------------------------------------------------------------------------
+def _extents(*disks):
+    data = struct.pack("<II", len(disks), 0)
+    for disk in disks:
+        data += struct.pack("<IIqq", disk, 0, 0, 0)
+    return data
+
+
+class WindowsEnumerationTests(unittest.TestCase):
+    """Drive 0 is a data disk, 1 holds C:, 2 the boot partition, 3 is a card."""
+
+    def _list(self, system=_extents(1), boot=_extents(2)):
+        def query(path, code, request=b""):
+            if code == fb.IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS:
+                return system if path == "\\\\.\\C:" else boot
+            index = int(path.rsplit("PhysicalDrive", 1)[1])
+            if index > 3:
+                return None
+            if code == fb.IOCTL_DISK_GET_DRIVE_GEOMETRY_EX:
+                return bytes(24) + struct.pack("<q", (index + 1) << 30)
+            strings = b"Acme\0Reader\0SN1\0"
+            return (struct.pack("<II2BBB5I", 1, 0, 0, 0, index == 3, 0,
+                                40, 45, 0, 52, 7 if index == 3 else 17)
+                    + bytes(8) + strings)
+
+        winreg = types.SimpleNamespace(
+            HKEY_LOCAL_MACHINE=0,
+            OpenKey=lambda *a: contextlib.nullcontext(),
+            QueryValueEx=lambda *a: (r"\Device\HarddiskVolume1", 1))
+        with mock.patch.dict(sys.modules, {"winreg": winreg}), \
+             mock.patch.object(fb, "_system32",
+                               new=lambda tool: "C:\\Windows\\system32\\" + tool), \
+             mock.patch.object(fb, "_windows_query", new=query):
+            return sorted(fb._list_devices_windows(), key=lambda d: d["index"])
+
+    def test_protects_system_and_boot_disks_only(self):
+        devices = self._list()
+        self.assertEqual([d["index"] for d in devices], [0, 1, 2, 3])
+        self.assertEqual([d["index"] for d in devices if d["protected"]], [1, 2])
+        self.assertEqual([d["index"] for d in devices if d["removable"]], [3])
+        self.assertEqual(devices[3]["size"], 4 << 30)
+        self.assertEqual(devices[3]["detail"], "Acme Reader USB SN1")
+
+    def test_spanned_system_volume_protects_every_member(self):
+        devices = self._list(system=_extents(0, 1))
+        self.assertEqual([d["index"] for d in devices if d["protected"]],
+                         [0, 1, 2])
+
+    def test_unknown_system_disk_offers_nothing(self):
+        with self.assertRaises(fb.FlasherError):
+            self._list(system=None)
+
+
+class ServiceStateTests(unittest.TestCase):
+    def test_state_is_read_from_sc_output_not_from_other_fields(self):
+        output = ("\r\nSERVICE_NAME: ShellHWDetection \r\n"
+                  "        TYPE               : 30  WIN32  \r\n"
+                  "        STATE              : {}  {} \r\n"
+                  "        WIN32_EXIT_CODE    : 0  (0x0)\r\n")
+        self.assertEqual(
+            fb._parse_service_state(output.format(4, "RUNNING")), 4)
+        self.assertEqual(
+            fb._parse_service_state(output.format(1, "STOPPED")), 1)
+        self.assertIsNone(fb._parse_service_state("FAILED 1060:"))
+
 
 # ---------------------------------------------------------------------------
 #  The auto-mount guard
@@ -238,6 +326,16 @@ class RawAccessGuardTests(unittest.TestCase):
             ("service", True),
             ("automount", True),
         ])
+
+    def test_service_that_stops_too_late_is_still_restarted(self):
+        patches, _events = self._patches()
+        self._enter(patches)
+        with mock.patch.object(fb, "_set_shell_hw_detection",
+                               return_value=False) as set_service:
+            with fb.WindowsRawAccessGuard(lambda _m: None):
+                pass
+        self.assertEqual(set_service.call_args_list,
+                         [mock.call(False), mock.call(True)])
 
     def test_restores_even_when_body_raises(self):
         patches, events = self._patches()

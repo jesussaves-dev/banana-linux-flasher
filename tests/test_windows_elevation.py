@@ -77,6 +77,8 @@ class PrivilegedWorkerTests(WorkerRequestMixin, unittest.TestCase):
 
     def _run(self, request_path):
         with mock.patch.object(fb, "is_elevated", return_value=True), \
+             mock.patch.object(fb, "list_devices",
+                               return_value=[dict(DEVICE)]), \
              mock.patch.object(fb, "wipe_device") as wipe, \
              mock.patch.object(fb, "flash_device", side_effect=self._fake_flash):
             self.wipe = wipe
@@ -111,6 +113,8 @@ class PrivilegedWorkerTests(WorkerRequestMixin, unittest.TestCase):
             raise fb.FlasherError("simulated write failure")
 
         with mock.patch.object(fb, "is_elevated", return_value=True), \
+             mock.patch.object(fb, "list_devices",
+                               return_value=[dict(DEVICE)]), \
              mock.patch.object(fb, "wipe_device"), \
              mock.patch.object(fb, "flash_device", side_effect=boom):
             rc = fb._privileged_write_main(request_path)
@@ -129,6 +133,23 @@ class PrivilegedWorkerTests(WorkerRequestMixin, unittest.TestCase):
         self.assertEqual(rc, 1)
         with open(request["result_file"], encoding="utf-8") as handle:
             self.assertFalse(json.load(handle)["ok"])
+
+    def test_rechecks_the_real_drive_before_wiping(self):
+        # The request claims an unprotected 32 GiB card in every case.
+        for actual in ([],
+                       [{**DEVICE, "protected": True}],
+                       [{**DEVICE, "size": DEVICE["size"] * 2}]):
+            request_path, request = self._make_request()
+            with mock.patch.object(fb, "is_elevated", return_value=True), \
+                 mock.patch.object(fb, "list_devices", return_value=actual), \
+                 mock.patch.object(fb, "wipe_device") as wipe:
+                self.assertEqual(fb._privileged_write_main(request_path), 1)
+            wipe.assert_not_called()
+
+    def test_refuses_image_larger_than_card_before_wiping(self):
+        request_path, request = self._make_request(total=DEVICE["size"] + 1)
+        self.assertEqual(self._run(request_path), 1)
+        self.wipe.assert_not_called()
 
     def test_refuses_unexpected_target(self):
         request_path, request = self._make_request(

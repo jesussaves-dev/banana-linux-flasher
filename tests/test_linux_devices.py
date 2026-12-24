@@ -5,6 +5,7 @@ A fake /sys/class/block tree stands in for sysfs, so these run anywhere.
 """
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -104,6 +105,25 @@ class LinuxDiskResolutionTests(unittest.TestCase):
                 mock.patch.object(fb.subprocess, "check_output",
                                   side_effect=OSError):
             self.assertEqual(fb._linux_protected_disks(), {"mmcblk0"})
+
+    def test_built_in_sd_slot_is_removable_but_emmc_is_not(self):
+        lsblk = json.dumps({"blockdevices": [
+            {"name": name, "size": 1 << 30, "rm": False, "type": "disk"}
+            for name in ("mmcblk0", "nvme0n1", "sda")]})
+        for kind, expected in (("SD", True), ("MMC", False)):
+            folder = os.path.join(self.sys.cls, "mmcblk0", "device")
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, "type"), "w") as handle:
+                handle.write(kind + "\n")
+            with mock.patch.object(fb, "_linux_protected_disks",
+                                   return_value=set()), \
+                 mock.patch.object(fb.subprocess, "check_output",
+                                   return_value=lsblk):
+                removable = {d["path"]: d["removable"]
+                             for d in fb._list_devices_linux()}
+            self.assertEqual(removable, {"/dev/mmcblk0": expected,
+                                         "/dev/nvme0n1": False,
+                                         "/dev/sda": False})
 
     def test_mount_field_unescape(self):
         self.assertEqual(fb._unescape_mount_field(r"/run/media/me/MY\040CARD"),
