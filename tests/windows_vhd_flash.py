@@ -49,6 +49,11 @@ def read_disk(path: str, size: int) -> bytes:
     return bytes(data[:size])
 
 
+def changed_sectors(old: bytes, new: bytes) -> list[int]:
+    return [i // 512 for i in range(0, len(old), 512)
+            if old[i:i + 512] != new[i:i + 512]]
+
+
 def make_image() -> bytes:
     """Random data behind a valid MBR with one Linux partition, ragged tail."""
     mbr = bytearray(512)
@@ -107,7 +112,8 @@ def main() -> int:
     settings = (fb._automount_enabled(), powershell(services))
     print("automount, ShellHWDetection:", settings)
 
-    with tempfile.TemporaryDirectory() as workdir:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as workdir:
+        workdir = os.path.realpath(workdir)     # diskpart needs the long name
         vhd = os.path.join(workdir, "card.vhdx")
         # Attach a "card" with a mounted NTFS volume, as a used card would be.
         diskpart(f'create vdisk file="{vhd}" maximum=256 type=expandable',
@@ -117,7 +123,7 @@ def main() -> int:
             time.sleep(3)
             known = {d["index"] for d in before}
             card, = [d for d in fb.list_devices() if d["index"] not in known]
-            print("virtual card:", card)
+            print("virtual card:", ascii(card))
             assert not card["protected"] and card["size"] == 256 * MIB
 
             content = make_image()
@@ -127,14 +133,25 @@ def main() -> int:
             total = len(content)
 
             # 2. Requests that must be refused without touching any disk.
+            # Windows itself keeps writing inside the mounted volume, so only
+            # the sectors before it count. A wipe or flash starts at sector 0.
             start = read_disk(card["path"], MIB)
+            first = int.from_bytes(start[454:458], "little")
+            assert 0 < first < 2048 and start[510:512] == b"\x55\xaa"
+            time.sleep(5)
+            print("volume starts at sector", first, "- changed while idle:",
+                  changed_sectors(start, read_disk(card["path"], MIB)))
             forged = dict(system, protected=False)
             for device, size in ((forged, total),
                                  (dict(card, size=card["size"] + 512), total),
                                  (card, card["size"] + 1)):
                 result = run_helper(exe, workdir, image, device, size)
                 assert not result["ok"] and "Nothing was written" in result["error"]
-            assert read_disk(card["path"], MIB) == start, "a refusal wrote data"
+            changed = changed_sectors(start, read_disk(card["path"], MIB))
+            print("changed after the refusals:", changed)
+            assert all(s >= first for s in changed), "a refusal wrote data"
+            volume = start[first * 512:first * 512 + 512]
+            assert volume[3:7] == b"NTFS" and first not in changed
 
             # 3. A real flash, read back byte for byte.
             result = run_helper(exe, workdir, image, card, total)
@@ -145,7 +162,7 @@ def main() -> int:
             after = (fb._automount_enabled(), powershell(services))
             assert after == settings, (settings, after)
         finally:
-            diskpart(f'select vdisk file="{vhd}"', "detach vdisk")
+            powershell(f"Dismount-DiskImage -ImagePath '{vhd}'")
     print("VHD flash check passed")
     return 0
 
