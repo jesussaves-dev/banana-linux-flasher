@@ -1,6 +1,7 @@
 # PyInstaller build output
 build/
 dist/
+dist-rust/
 *.manifest
 !BananaLinuxFlasher.manifest
 

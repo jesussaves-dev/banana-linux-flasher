@@ -10,6 +10,9 @@
 #     an interpreter that has them)
 #   * curl or wget, and network access to fetch the pinned appimagetool
 #
+# APP_DIR=... packs the program and notices built by scripts/build_rust.sh
+# instead; Python is not needed then, but VERSION is.
+#
 # Produces: <OUTPUT_DIR>/BananaLinuxFlasher-<VERSION>-<arch>.AppImage
 set -euo pipefail
 
@@ -33,13 +36,19 @@ fi
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-echo "==> Building Linux binary with PyInstaller (version $VERSION, $APPIMAGE_ARCH)"
-(
-  cd "$ROOT"
-  "$PYTHON" -m PyInstaller --clean --noconfirm BananaLinuxFlasher.spec
-)
-BIN="$ROOT/dist/BananaLinuxFlasher"
-[ -x "$BIN" ] || { echo "error: PyInstaller did not produce $BIN" >&2; exit 1; }
+if [ -n "${APP_DIR:-}" ]; then
+  BIN="$APP_DIR/BananaLinuxFlasher"
+  # Makes the file reproducible.
+  export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct)}"
+else
+  echo "==> Building Linux binary with PyInstaller (version $VERSION, $APPIMAGE_ARCH)"
+  (
+    cd "$ROOT"
+    "$PYTHON" -m PyInstaller --clean --noconfirm BananaLinuxFlasher.spec
+  )
+  BIN="$ROOT/dist/BananaLinuxFlasher"
+fi
+[ -x "$BIN" ] || { echo "error: there is no program at $BIN" >&2; exit 1; }
 
 echo "==> Assembling AppDir"
 APPDIR="$WORK/BananaLinuxFlasher.AppDir"
@@ -47,6 +56,10 @@ mkdir -p "$APPDIR/usr/bin" \
          "$APPDIR/usr/share/applications" \
          "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 install -m 0755 "$BIN" "$APPDIR/usr/bin/BananaLinuxFlasher"
+if [ -n "${APP_DIR:-}" ]; then
+  install -D -m 0644 "$APP_DIR/THIRD-PARTY-NOTICES.txt" \
+    "$APPDIR/usr/share/doc/bananalinux-flasher/THIRD-PARTY-NOTICES.txt"
+fi
 install -m 0644 "$ROOT/docs/banana.png" "$APPDIR/bananalinux-flasher.png"
 install -m 0644 "$ROOT/docs/banana.png" \
   "$APPDIR/usr/share/icons/hicolor/256x256/apps/bananalinux-flasher.png"

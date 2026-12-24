@@ -1,0 +1,221 @@
+name: Rust
+
+# Tests, builds and exercises the Rust version in rust/. It publishes nothing:
+# releases are still made from the Python version by release.yml.
+on:
+  push:
+    paths:
+      - "rust/**"
+      - "scripts/**"
+      - "docs/**"
+      - "BananaLinuxFlasher.manifest"
+      - ".github/workflows/rust.yml"
+  pull_request:
+    paths:
+      - "rust/**"
+      - "scripts/**"
+      - ".github/workflows/rust.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        working-directory: rust
+        run: rustup toolchain install
+
+      - name: Check formatting and lints
+        working-directory: rust
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Check licences, advisories and sources of the dependencies
+        working-directory: rust
+        run: |
+          name=cargo-deny-0.22.3-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/deny.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$name.tar.gz"
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $RUNNER_TEMP/deny.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/deny.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$name/cargo-deny" --locked check
+
+      - name: Run the tests
+        working-directory: rust
+        run: |
+          cargo test --locked
+          cargo test --locked published_releases_resolve -- --ignored
+
+      - name: Flash a loop device
+        working-directory: rust
+        run: |
+          test=$(cargo test --locked --lib --no-run --message-format=json |
+            jq -r 'select(.executable and .profile.test) | .executable')
+          truncate -s 64M "$RUNNER_TEMP/card.img"
+          loop=$(sudo losetup --find --show "$RUNNER_TEMP/card.img")
+          sudo BANANA_TEST_DEVICE="$loop" "$test" --ignored --exact \
+            platform::linux::tests::flashes_a_loop_device | tee loop.log
+          grep -q "1 passed" loop.log
+          sudo losetup -d "$loop"
+
+      - name: Build twice and compare
+        run: |
+          scripts/build_rust.sh
+          git worktree add --detach "$RUNNER_TEMP/elsewhere"
+          cp -r ~/.cargo "$RUNNER_TEMP/cargo-home"
+          CARGO_HOME="$RUNNER_TEMP/cargo-home" "$RUNNER_TEMP/elsewhere/scripts/build_rust.sh"
+          cmp dist-rust/BananaLinuxFlasher "$RUNNER_TEMP/elsewhere/dist-rust/BananaLinuxFlasher"
+
+      - name: Build the AppImage
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml)
+          APP_DIR="$PWD/dist-rust" scripts/build_appimage.sh "$version" "$PWD/dist-rust"
+          cd "$RUNNER_TEMP"
+          "$GITHUB_WORKSPACE"/dist-rust/*.AppImage --appimage-extract >/dev/null
+          [ "$(squashfs-root/AppRun --version)" = "BananaLinux Flasher $version" ]
+
+      - name: Check that the GUI starts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xdotool libgl1 libegl1 libgl1-mesa-dri libxkbcommon-x11-0
+          xvfb-run -a bash -c '
+            dist-rust/BananaLinuxFlasher & app=$!
+            timeout 60 xdotool search --sync --onlyvisible --name "BananaLinux Flasher"
+            found=$?
+            kill $app
+            exit $found'
+
+      - name: Upload the AppImage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-linux-appimage-unqualified
+          path: dist-rust/*.AppImage
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    name: Windows
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        working-directory: rust
+        run: rustup toolchain install
+
+      - name: Check lints and run the tests
+        working-directory: rust
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+      # Attached with a mounted NTFS volume, as a used card would be. The test
+      # itself accepts nothing but a virtual disk.
+      - name: Flash a virtual disk
+        shell: pwsh
+        working-directory: rust
+        run: |
+          $vhd = "$env:RUNNER_TEMP\card.vhdx"
+          @("create vdisk file=`"$vhd`" maximum=256 type=expandable",
+            "select vdisk file=`"$vhd`"", "attach vdisk", "create partition primary",
+            "format fs=ntfs quick", "assign") | Set-Content -Encoding ascii "$env:RUNNER_TEMP\disk.txt"
+          diskpart /s "$env:RUNNER_TEMP\disk.txt"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Start-Sleep 3
+          $number = (Get-DiskImage $vhd).Number
+          $env:BANANA_TEST_DEVICE = "\\.\PhysicalDrive$number"
+          $output = cargo test --locked --lib -- --ignored --exact --nocapture platform::windows::tests::flashes_a_virtual_disk
+          $output
+          if ($LASTEXITCODE -or "$output" -notmatch "1 passed") { throw "The flash test did not pass" }
+          Dismount-DiskImage $vhd | Out-Null
+
+      - name: Build the executable
+        run: scripts/build_rust.sh x86_64-pc-windows-msvc
+
+      - name: Upload the executable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-windows-unqualified
+          path: dist-rust/
+          if-no-files-found: error
+          retention-days: 14
+
+      # Hosted runners have no graphics driver with OpenGL 2. The program then
+      # has to say so in a message box, which has the same title.
+      - name: Check that the GUI starts
+        shell: pwsh
+        run: |
+          $app = Start-Process dist-rust/BananaLinuxFlasher.exe -PassThru
+          foreach ($i in 1..60) {
+            Start-Sleep 1
+            $app.Refresh()
+            if ($app.HasExited -or $app.MainWindowTitle) { break }
+          }
+          if ($app.HasExited) { throw "The program ended with $($app.ExitCode)" }
+          $title = $app.MainWindowTitle
+          Add-Type -Namespace Win -Name Api -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int size);'
+          $class = New-Object System.Text.StringBuilder 256
+          [void][Win.Api]::GetClassName($app.MainWindowHandle, $class, 256)
+          $app | Stop-Process -Force
+          Write-Host "Window: '$title', class '$class'"
+          if ($title -notlike "*BananaLinux Flasher*") { throw "No window appeared" }
+          if ("$class" -eq "#32770") { Write-Host "::warning::Only the error message was shown; the GUI itself was not tested." }
+
+      - name: Scan with Microsoft Defender
+        shell: pwsh
+        run: scripts/scan_defender.ps1 dist-rust/BananaLinuxFlasher.exe
+
+  macos:
+    name: macOS
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        working-directory: rust
+        run: rustup toolchain install
+
+      - name: Check lints and run the tests
+        working-directory: rust
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Flash a RAM disk
+        working-directory: rust
+        run: |
+          test=$(cargo test --locked --lib --no-run --message-format=json |
+            jq -r 'select(.executable and .profile.test) | .executable')
+          disk=$(hdiutil attach -nomount ram://131072 | tr -d '[:space:]')
+          sudo BANANA_TEST_DEVICE="$disk" "$test" --ignored --exact \
+            platform::macos::tests::flashes_a_ram_disk | tee ram.log
+          grep -q "1 passed" ram.log
+          hdiutil detach "$disk"
+
+      - name: Build the program
+        run: |
+          scripts/build_rust.sh
+          dist-rust/BananaLinuxFlasher --version
