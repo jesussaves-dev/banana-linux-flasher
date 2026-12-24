@@ -408,6 +408,10 @@ impl Usage {
         if own().any(|volume| volume.in_folder) {
             return Some("it is mounted in a folder");
         }
+        // Its volumes are not listed, so what it holds cannot be examined.
+        if offline == Some(true) {
+            return Some("it is offline");
+        }
         if removable {
             return None;
         }
@@ -419,7 +423,6 @@ impl Usage {
             (Some(Layout { partitions: true, .. }), _) => {
                 Some("it is an internal drive with existing partitions")
             }
-            (_, Some(true)) => Some("it is an internal drive that is offline"),
             _ => Some("it is an internal drive whose use could not be determined"),
         }
     }
@@ -718,6 +721,7 @@ mod tests {
         assert_eq!(reason(true, None, None), None);
         assert!(reason(false, USED, Some(false)).unwrap().contains("partitions"));
         assert!(reason(false, BLANK, Some(true)).unwrap().contains("offline"));
+        assert!(reason(true, USED, Some(true)).unwrap().contains("offline"));
         assert!(reason(false, BLANK, None).unwrap().contains("determined"));
         assert!(reason(false, None, Some(false)).unwrap().contains("determined"));
     }

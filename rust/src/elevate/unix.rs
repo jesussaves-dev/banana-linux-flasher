@@ -121,7 +121,19 @@ fn validate(sudo: &Path, password: &str) -> Result<bool> {
     child.wait().map(|status| status.success()).map_err(failed)
 }
 
+const ENDING_SIGNALS: [i32; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
+
+fn ignore_signals() {
+    for signal in ENDING_SIGNALS {
+        // SAFETY: ignoring a signal installs no handler.
+        unsafe { libc::signal(signal, libc::SIG_IGN) };
+    }
+}
+
 pub fn helper_main(_: impl Iterator<Item = OsString>) -> ExitCode {
+    // Ending at once would leave a half-written card that looks usable. When
+    // the GUI ends, its pipe closes, which cancels and clears the card.
+    ignore_signals();
     let done = helper::serve(BufReader::new(std::io::stdin()), std::io::stdout(), &helper::System);
     if done { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
@@ -139,6 +151,18 @@ mod tests {
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    #[test]
+    fn signals_do_not_end_the_helper() {
+        ignore_signals();
+        for signal in ENDING_SIGNALS {
+            // SAFETY: ends the test run unless the signal is ignored.
+            unsafe {
+                libc::raise(signal);
+                libc::signal(signal, libc::SIG_DFL);
+            }
+        }
     }
 
     #[test]

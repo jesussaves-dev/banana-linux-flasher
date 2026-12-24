@@ -99,6 +99,8 @@ struct Snapshot {
     /// Partitions and disks that belong to a ZFS pool; listed only if a ZFS
     /// filesystem is mounted.
     zfs: Vec<String>,
+    /// Whether a ZFS pool is in use, even without a mounted filesystem.
+    pools: bool,
     /// Maps `/dev/...` to a kernel device name; replaced in tests.
     resolve: fn(&str) -> Option<String>,
 }
@@ -180,7 +182,10 @@ impl Snapshot {
             mounts = read()?;
         }
         let sys = PathBuf::from("/sys");
-        let zfs = if mounts.iter().any(|m| m.kind == "zfs") {
+        // Every imported pool has a directory here, mounted or not.
+        let pools = Path::new("/proc/spl/kstat/zfs");
+        let pools = names(pools)?.iter().any(|name| pools.join(name).is_dir());
+        let zfs = if pools || mounts.iter().any(|m| m.kind == "zfs") {
             zfs_members(&sys, Path::new("/run/udev/data"))?
         } else {
             Vec::new()
@@ -190,6 +195,7 @@ impl Snapshot {
             mounts,
             swaps: attribute("/proc/swaps".into())?.unwrap_or_default(),
             zfs,
+            pools,
             resolve: kernel_name,
         })
     }
@@ -345,6 +351,16 @@ impl Snapshot {
                     }
                 }
                 None => unknown = lost(&path),
+            }
+        }
+        if self.pools {
+            match self.disks_of(self.zfs.clone())?.filter(|disks| !disks.is_empty()) {
+                Some(disks) => {
+                    for disk in disks {
+                        reasons.entry(disk).or_insert_with(|| "it is part of a ZFS pool".into());
+                    }
+                }
+                None => unknown = lost("a ZFS pool"),
             }
         }
         // The kernel lets a disk be written that a loop device makes available.
@@ -689,6 +705,7 @@ mod tests {
                 mounts: parse_mounts(&text).unwrap(),
                 swaps: format!("Filename Type Size Used Priority\n{swaps}"),
                 zfs: zfs_members(self.0.path(), &self.0.path().join("udev")).unwrap(),
+                pools: false,
                 resolve: |source| Some(source.rsplit('/').next()?.to_owned()),
             }
         }
@@ -838,6 +855,20 @@ mod tests {
         let snapshot = sys.snapshot(&[("0:30", "/", "zfs", "tank/root")], "");
         assert!(reason(&snapshot, "sda").unwrap().contains("running system"));
         assert_eq!(reason(&snapshot, "sdb"), None);
+    }
+
+    #[test]
+    fn zfs_pools_without_a_mount_are_protected() {
+        let sys = usual();
+        let mut snapshot = sys.snapshot(&[ROOT], "");
+        assert_eq!(reason(&snapshot, "sdb"), None);
+        snapshot.pools = true;
+        assert!(reason(&snapshot, "sdb").unwrap().contains("ZFS pool could not be determined"));
+
+        sys.write("udev/b8:17", "E:ID_FS_TYPE=zfs_member\n");
+        let mut snapshot = sys.snapshot(&[ROOT], "");
+        snapshot.pools = true;
+        assert!(reason(&snapshot, "sdb").unwrap().contains("part of a ZFS pool"));
     }
 
     #[test]

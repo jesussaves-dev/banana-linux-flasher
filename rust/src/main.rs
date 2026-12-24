@@ -5,6 +5,13 @@ use std::process::ExitCode;
 use bananalinux_flasher::{APP_NAME, VERSION, elevate, gui, helper};
 
 fn main() -> ExitCode {
+    // Never load libraries from the download folder or the search path.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader as loader;
+        // SAFETY: no pointers are passed. It fails only for invalid flags.
+        unsafe { loader::SetDefaultDllDirectories(loader::LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    }
     // The helper role is decided before anything of the GUI is initialized.
     let mut args = std::env::args_os().skip(1);
     match args.next() {
