@@ -36,14 +36,13 @@ you by [GitHub Actions](.github/workflows/build-exe.yml) on every `v*` tag.
 > Windows may show a SmartScreen notice for this unsigned community build.
 > Choose **More info → Run anyway**.
 >
-> **Antivirus warnings:** some engines (including Windows Defender) flag
-> unsigned PyInstaller apps as `Trojan:Win32/Wacatac` or similar. This is a
-> false positive caused by the packer, not the app. Releases are built without
-> UPX and with a source-compiled bootloader to minimise this, and every release
-> ships a `BananaLinuxFlasher.exe.sha256` so you can confirm your download
-> (`Get-FileHash BananaLinuxFlasher.exe`) matches what CI built. If it is still
-> quarantined, restore it from **Windows Security → Protection history**, or
-> run from source (below).
+> **Antivirus warnings:** several engines, including Microsoft Defender
+> (`Trojan:Win32/Wacatac.B!ml`), report the 2.0.2 executable. Our own check
+> found no sign of tampering (see [CHANGELOG.md](CHANGELOG.md)), but the
+> executable is not code-signed and may still be reported. Compare your
+> download (`Get-FileHash BananaLinuxFlasher.exe`) with the release's
+> `SHA256SUMS`. If your antivirus reports it, please don't override it: run
+> from source (below) and open an issue with the exact detection name.
 
 ## ⬇️ Download for Linux (AppImage)
 
@@ -108,8 +107,9 @@ which are present on virtually every desktop distro. It is built by
 **Safety first**
 
 * Enumerates only physical drives and **never** offers the disk the OS boots
-  from (Linux: root disk + any mounted disk; macOS: non-removable internal disks;
-  Windows: the `%SystemDrive%` disk). Protected devices are labelled and refused.
+  from (Linux: root disk + any mounted disk; macOS: the startup disk and
+  non-removable internal disks; Windows: the `%SystemDrive%` disk and the boot
+  partition's disk). Protected devices are labelled and refused.
 * Optional **SHA-256 verification** against the release's `SHA256SUMS-*.txt`.
   On mismatch the card is left untouched.
 * A destructive-action confirmation dialog before anything is written.
@@ -200,7 +200,7 @@ skipped.
 ## Testing (no Windows PC required)
 
 The Windows flashing path can't run natively on Linux, but its logic is
-covered by tests that replace the `kernel32` / PowerShell / `mountvol`
+covered by tests that replace the `kernel32` / `sc` / `mountvol`
 boundary with in-memory fakes. This exercises the parts that actually break:
 streaming offsets, short writes, retry-on-`ACCESS_DENIED`, and the
 auto-mount guard's disable-then-always-restore contract.
@@ -214,10 +214,10 @@ python3 -m pytest tests -v
 These run automatically on every push/PR via
 [`.github/workflows/tests.yml`](.github/workflows/tests.yml).
 
-> These tests validate the *logic*, not the real Win32 calls. Confirming the
-> actual raw write and the "format this disk" fix still requires Wine or a real
-> Windows machine with a spare card (the Windows `.exe` cannot be built from
-> Linux — PyInstaller does not cross-compile).
+> These tests validate the *logic*, not the real Win32 calls. The Windows build
+> additionally flashes a virtual disk with the finished `.exe` and reads it back
+> ([`tests/windows_vhd_flash.py`](tests/windows_vhd_flash.py)). Real card
+> readers still need a real Windows machine with a spare card.
 
 ---
 
@@ -231,14 +231,18 @@ networking modules.
 Build it locally (on Windows) with:
 
 ```powershell
-python -m pip install pyinstaller
+python -m pip install --require-hashes -r requirements-build.txt
 pyinstaller --clean --noconfirm BananaLinuxFlasher.spec
 ```
 
-The binary is written to `dist\BananaLinuxFlasher.exe`. The same command is run
-automatically by [`.github/workflows/build-exe.yml`](.github/workflows/build-exe.yml),
-which triggers on `v*` tags and manual `workflow_dispatch`, uploads the executable
-as a build artifact, and attaches it to the GitHub Release for tagged builds.
+The binary is written to `dist\BananaLinuxFlasher.exe`. CI builds it in
+[`.github/workflows/build-exe.yml`](.github/workflows/build-exe.yml), additionally
+compiling PyInstaller's bootloader from source, then starts the program, flashes a
+virtual disk with it and scans it with Microsoft Defender.
+
+Pushing a `v*` tag runs [`release.yml`](.github/workflows/release.yml): tests,
+both builds, then a **draft** release with `SHA256SUMS`. A maintainer scans the
+drafted files and publishes the release.
 
 ---
 
@@ -249,16 +253,16 @@ with PyInstaller, wraps it in an AppDir, and produces a portable AppImage with
 [`appimagetool`](https://github.com/AppImage/appimagetool):
 
 ```bash
-python3 -m pip install --user pyinstaller   # or use a venv
+python3 -m pip install --require-hashes -r requirements-build.txt   # in a venv
 ./scripts/build_appimage.sh
 ```
 
 The result is written to `dist/BananaLinuxFlasher-<version>-<arch>.AppImage`.
 The same script is run by
 [`.github/workflows/build-appimage.yml`](.github/workflows/build-appimage.yml)
-on every `v*` tag. `appimagetool` is downloaded automatically on first run, and
-the build uses `--appimage-extract-and-run`, so it works without FUSE (containers
-and CI included).
+on every `v*` tag. A pinned `appimagetool` is downloaded and checked against its
+SHA-256, and the build uses `--appimage-extract-and-run`, so it works without
+FUSE (containers and CI included).
 
 ---
 
@@ -294,8 +298,9 @@ it:
    `flash_banana.py --privileged-write <request>` through `ShellExecuteExW` with
    the `"runas"` verb, which shows the UAC prompt. Running from a PyInstaller
    build, the same `.exe` is relaunched in helper mode.
-4. The **helper** (a GUI-less process) re-checks that it is elevated, refuses
-   protected/system disks and unexpected targets, then performs the wipe +
+4. The **helper** (a GUI-less process) re-checks that it is elevated, looks at
+   the real drive again, refuses protected/system disks, changed drives and
+   unexpected targets, then performs the wipe +
    volume locking + raw write. It appends newline-delimited JSON events
    (`status`, `progress`, `log`, `done`) to the status file and writes a final
    `result.json`.
@@ -303,8 +308,7 @@ it:
    the Tk progress bar and log, and waits on the helper's process handle. A
    dismissed UAC prompt, a helper failure, or Cancel are all surfaced cleanly.
    Cancel drops a `cancel` marker file the helper watches, so it stops after
-   the current block and restores automount / Shell Hardware Detection; it is
-   only force-terminated if it does not exit within 20 seconds.
+   the current block and restores automount / Shell Hardware Detection.
 
 The hand-off uses files inside a per-user temp directory rather than an
 inherited pipe, which keeps the worker independent of the parent's stdio
@@ -327,7 +331,7 @@ cannot be pointed at the system disk.
 | Windows: *"Administrator rights are required … UAC prompt was dismissed"* | You declined the elevation prompt. Press **Download & Flash** again and choose **Yes** on the UAC dialog. |
 | Windows: *"Could not start the elevated helper"* | The UAC elevation failed (group policy, disabled UAC, or a locked-down account). Try running the app from an Administrator account. |
 | Windows: SmartScreen blocks the `.exe` | The release is unsigned. Choose **More info → Run anyway**, or run from source. |
-| Windows: Defender / antivirus deletes or quarantines the `.exe` | False positive on the unsigned PyInstaller packer. Compare the file's SHA-256 with the release's `.exe.sha256`, then restore it from **Windows Security → Protection history → Allow**. You can also report it at <https://www.microsoft.com/wdsi/filesubmission> as a false positive. |
+| Windows: Defender / antivirus deletes or quarantines the `.exe` | Don't override it. Run from source instead, and open an issue with the detection name, the file's SHA-256 and your Windows version. See *Antivirus warnings* above. |
 | Windows: write fails with *Windows error 87* at the very end | Fixed: the final partial chunk is now padded to a whole sector, which raw disk writes require. |
 | Linux: AppImage won't start (*"Permission denied"*) | Make it executable first: `chmod +x BananaLinuxFlasher-*.AppImage`. |
 | Linux: AppImage fails to mount (*FUSE* / *"dlopen"* error) | Run it without FUSE: `./BananaLinuxFlasher-*.AppImage --appimage-extract-and-run`. |
