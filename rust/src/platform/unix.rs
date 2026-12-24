@@ -1,4 +1,4 @@
-//! Shared by Linux and macOS.
+//! Basic system calls for Unix systems.
 
 use std::ffi::CString;
 use std::fs::File;

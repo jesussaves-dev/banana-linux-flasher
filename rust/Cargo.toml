@@ -36,10 +36,6 @@ winit = { version = "0.30.13", default-features = false, features = ["rwh_06"], 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2-core-foundation = "0.3"
-objc2-io-kit = { version = "0.3", features = ["libc"] }
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

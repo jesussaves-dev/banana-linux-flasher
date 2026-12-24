@@ -11,13 +11,6 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{list_devices, open_drive};
 
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(any(target_os = "macos", test))]
-mod media;
-#[cfg(target_os = "macos")]
-pub use macos::{list_devices, open_drive};
-
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

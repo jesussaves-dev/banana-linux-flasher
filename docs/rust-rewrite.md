@@ -5,6 +5,11 @@ Status: **development, not qualified, not released.** The Python program
 with its tests, release workflow and history, until every item under
 [Qualification](#qualification) is done.
 
+The Rust version is for Linux and Windows. macOS is left for a later version;
+until then, Mac users run the Python program from source. Commit `98a8a27` has
+the last macOS code. It wrote and verified a RAM disk in CI, but was never used
+with a card, and its window was never seen.
+
 ## Why
 
 The rewrite is justified by the privileged path, not by antivirus results.
@@ -15,13 +20,31 @@ These are weaknesses of the Python version (2.0.3):
 | After writing | Card is not read back | Whole image is read back and compared |
 | Image check on Windows | Hash checked before elevation, not after | The elevated helper hashes what it reads |
 | Talking to the elevated process (Windows) | Request and status files the user can write | Named pipe, checked process ID, one request |
-| Drive check on Linux and macOS | In the unprivileged process, before `sudo` commands | In the elevated helper, before and after opening the drive |
-| Failed lookups | Some are ignored (Linux mounts, Windows boot partition) or give an empty list (macOS) | No drive is offered, or all are protected |
-| Tools run as administrator | `diskpart`, `dd`, `umount`, `diskutil` and others | None; system calls only |
+| Drive check on Linux | In the unprivileged process, before `sudo` commands | In the elevated helper, before and after opening the drive |
+| Failed lookups | Some are ignored (Linux mounts, Windows boot partition) | No drive is offered, or all are protected |
+| Tools run as administrator | `diskpart`, `dd`, `umount` and others | None; system calls only |
 | No published checksum | Warns and continues | Refuses |
 
-Costs: about 6,700 lines instead of one Python file, a larger dependency tree
-for the window and TLS, and a program that needs OpenGL 2 or newer.
+Costs: about 6,700 lines instead of one Python file, and a larger dependency
+tree for the window and TLS.
+
+### Compared with the Python version
+
+Measured on one Linux x64 computer. The Windows sizes are from the published
+file and from CI; start and memory were not compared there.
+
+| | Python | Rust |
+| --- | --- | --- |
+| Windows `.exe` | 12.4 MB (2.0.2) | 8.6 MB |
+| Linux AppImage | 14.9 MB (2.0.2) | 5.3 MB |
+| Time until the window is shown | 320–330 ms (2.0.2) | 45–60 ms |
+| Memory (PSS) | 48 MB (2.0.2) | 17 MB |
+| Write a 1 GiB image | 3.6 s (2.0.3) | 2.9 s |
+| Check, write and read back | 4.0 s, without read-back (2.0.3) | 6.9 s |
+
+The last two rows were written to a file in memory, so they show the cost of the
+program and not the speed of a card. On a real card, reading back adds the time
+the card needs to read the whole image.
 
 The rewrite is not a way around antivirus detection. An unsigned new program
 may be reported as well. See [Antivirus reports](#antivirus-reports).
@@ -78,13 +101,19 @@ tested alone with `--no-default-features`.
 - **Linux:** disks behind `/`, mounts outside `/media` and `/run/media`, swap,
   LVM, LUKS, RAID, btrfs members, ZFS members and loop devices. If the disk of a
   mount cannot be found, all disks are protected, removable ones included.
+  An imported ZFS pool counts as in use even if none of it is mounted.
 - **Windows:** disks of the running and boot volume, volumes on several disks,
   storage pools, dynamic disks and volumes mounted in a folder. An internal disk
   is offered only if it is online and its partition table is readable and empty.
-- **macOS:** the startup disk, all internal non-removable disks and mounts
-  outside `/Volumes`. If the startup disk cannot be found, nothing is listed.
+  A removable drive that is offline is refused.
 
 An unprotected drive that is not removable needs an extra confirmation.
+
+### Window
+
+The window is drawn by the processor (`gui/raster.rs`) and handed to the system
+as a finished picture. It needs no OpenGL and no graphics driver. On Linux the
+picture matched the earlier OpenGL version, with less than half the memory.
 
 ## Independent review
 
@@ -93,31 +122,44 @@ of them used real hardware.
 
 | Finding | Severity | Resolution |
 | --- | --- | --- |
-| The manifest was built from a second read of the image that was not compared with the hash (Linux, macOS) | High | Both come from checked reads; test added |
+| The manifest was built from a second read of the image that was not compared with the hash (Linux) | High | Both come from checked reads; test added |
 | Linux: a disk in use through a loop device was offered | High | Traced to the disk; unknown backing protects everything; tests added |
 | Windows: a disk without a visible volume counted as unused | Medium | Partition table and offline state are checked; tests added |
 | Windows: a USB disk mounted in a folder was offered | Medium | Protected; test added |
 | Linux: ZFS members on USB were offered if the pool could not be located | Medium | Members are read from udev; otherwise everything is protected; tests added |
 | Linux: `/boot` behind an idle automount was not seen | Medium | It is mounted first; if that fails, everything is protected; test added |
-| Linux and macOS: volumes were unmounted before the drive was compared again | Low | One listing decides both; compared again after opening |
+| Linux: volumes were unmounted before the drive was compared again | Low | One listing decides both; compared again after opening |
 | Closing the window twice during cleanup leaves the downloaded image in the temporary folder | Low | Accepted, see limitations |
 
-The fixes have not been reviewed independently again.
+Two further reviews, also by reading the source, covered these fixes and the
+later changes. They found:
+
+| Finding | Severity | Resolution |
+| --- | --- | --- |
+| A shape to the right of the window ended the program | High | Fixed; test added |
+| Linux: disks of an imported ZFS pool without mounts were offered | Low | Protected; tests added |
+| Windows: a removable drive set offline was accepted | Low | Refused |
+| Linux: a signal could end the helper before it cleaned up | Low | The helper ignores it and stops through its pipe |
+| Windows: a library next to the program could be loaded | Low | Only the system folder is searched |
+| Windows: progress stood still while the window was moved | Low | Fixed; not tested on Windows |
 
 ## Dependencies and licenses
 
 `cargo-deny` checks advisories, licenses and sources (`rust/deny.toml`) and
 passes. All third-party code is under permissive licenses; crates that also
-offer GPL or LGPL are used under their other license. The window uses `eframe`
-with OpenGL, downloads use `ureq` and `rustls`. The privileged part needs 37
-packages on Linux, 36 on Windows and 47 on macOS, including build-time macros.
+offer GPL or LGPL are used under their other license. The window uses `egui`,
+`winit` and `softbuffer`, downloads use `ureq` and `rustls`. The privileged part
+needs 45 packages on Linux and 43 on Windows, including those used only for
+building.
 
 - `scripts/rust_notices.sh` writes `THIRD-PARTY-NOTICES.txt`, which has to be
   shipped with the program.
 - `ring` contains assembled object files for Windows. They are pinned by
   `Cargo.lock` but not built from source.
-- **This repository has no license file.** The owner has to choose one before a
-  release.
+- The project is under GPL-3.0-or-later (`LICENSE`), which permits combining it
+  with these dependencies. The fonts keep their own licenses, see `docs/fonts/`.
+- Where the artwork (`docs/banana.png`, `docs/banana-sprite.png`, the icon) was
+  made is not recorded. The owner has to confirm that it may be licensed too.
 
 ## Building
 
@@ -129,7 +171,7 @@ APP_DIR=$PWD/dist-rust scripts/build_appimage.sh 3.0.0-dev.1 $PWD/dist-rust
 `rust/rust-toolchain.toml` pins the compiler and `Cargo.lock` every package.
 Source paths and timestamps are kept out of the result. On Linux, two builds in
 different folders with separate package caches were identical, and so were two
-AppImages made from them. This has not been shown for Windows or macOS.
+AppImages made from them. This has not been shown for Windows.
 
 Tests, in `rust/`:
 
@@ -141,9 +183,9 @@ cargo test
 
 Two tests that erase a loop device or virtual disk, and one that uses the
 network, are ignored unless requested. `.github/workflows/rust.yml` runs
-everything on all three systems, builds twice and compares, and uploads files
-named `*-unqualified`. It publishes nothing. **It has never run**, because the
-branch has not been pushed.
+everything on both systems, opens the window, compares two Linux builds,
+scans the Windows program with Microsoft Defender and uploads files named
+`*-unqualified`. It publishes nothing.
 
 ## Releasing
 
@@ -159,46 +201,39 @@ Releases still come from the Python `release.yml`. After qualification:
 
 ## Qualification
 
-Done, on one Linux x64 computer:
+Done, on one Linux x64 computer and on GitHub's virtual machines. None of this
+is a test with a real card:
 
-- [x] Unit tests on Linux; the Windows tests under Wine
-- [x] Type check of the macOS code
+- [x] Unit tests on Linux and Windows
+- [x] Flash and read back a loop device (Linux) and a virtual disk (Windows)
+- [x] The window opens on both systems, on Windows without a graphics driver
 - [x] Advisory, license and source check
 - [x] Reproducible Linux build and AppImage
-- [x] Independent review of the destructive operations, findings fixed
+- [x] Independent review of the destructive operations and of the fixes
+- [x] License chosen
 
 Open. Each item blocks a release:
 
-- [ ] The new workflow passes on all three systems
-- [ ] Flash a loop device (Linux), virtual disk (Windows) and RAM disk (macOS)
-- [ ] Flash and boot a real card on Windows 10, Windows 11, Linux and macOS
-      (Apple and Intel), with a USB reader and a built-in one
+- [ ] Flash and boot a real card on Windows 10, Windows 11 and Linux, with a USB
+      reader and a built-in one
 - [ ] Remove the card while writing and while verifying; cancel; close the window
 - [ ] Write-protected, full-size counterfeit and too small cards
 - [ ] Exchange the card between selection and confirmation
 - [ ] UAC accepted and refused; `sudo` with a right, wrong and missing password,
       from the AppImage too
 - [ ] The system disk is protected on real computers with LVM, LUKS, btrfs, ZFS,
-      BitLocker, Storage Spaces, a USB startup disk and an external macOS disk
-- [ ] The window starts on Windows without a graphics driver, in a VM and over
-      Remote Desktop, or shows a clear message
-- [ ] Review of the fixes listed above
-- [ ] License chosen by the owner
+      BitLocker, Storage Spaces and a USB startup disk
+- [ ] The window works over Remote Desktop and on scaled Windows monitors
+- [ ] Origin of the artwork confirmed by the owner
 - [ ] Antivirus results of the final files recorded and reported to the vendors
 
 ## Known limitations
 
 - A card replaced in the same reader by one of the same size may not be noticed
   on Windows if the reader reports its own name instead of the card's.
-- macOS has never been run. Unproven assumptions: exclusive opening works on
-  `/dev/rdiskN`, the system refuses disks with mounted partitions, APFS cards can
-  be released by unmounting, and `sudo` may access removable volumes. Where these
-  are wrong, flashing is expected to fail before anything is written.
 - The text field may keep the `sudo` password in memory until the program ends.
-- OpenGL 2 is required. The Python version runs without it.
-- Windows loads `opengl32.dll` for the window. Whether a file of that name next
-  to the program could be loaded has not been checked. The helper does not use
-  OpenGL.
+- On small screens Windows may place the lower edge of the window behind the task
+  bar. The window can be moved, and its content scrolls.
 - Closing the window a second time during cleanup ends the program at once; the
   downloaded image may stay in the temporary folder.
 - TLS uses `ring`, which has no post-quantum key exchange. The downloads are
@@ -217,6 +252,11 @@ is kept unchanged. Results so far:
 The prepared reports to
 [Microsoft](https://www.microsoft.com/en-us/wdsi/filesubmission) and
 [Bitdefender](https://www.bitdefender.com/consumer/support/answer/29358/) have
-not been sent; that needs the owner. The Rust executable has not been scanned.
-It is not packed, obfuscated or changed in any way to influence scanners. Code
-signing is the lasting improvement for both versions.
+not been sent; that needs the owner.
+
+CI scans every Rust `.exe` with Microsoft Defender, current signatures and cloud
+lookup, after checking that a test file is detected. It reported nothing so far.
+This says nothing about other scanners or later signatures, and no Rust file has
+been sent to VirusTotal or a vendor. The program is not packed, obfuscated or
+changed in any way to influence scanners. Code signing is the lasting
+improvement for both versions.

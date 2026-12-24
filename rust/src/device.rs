@@ -19,8 +19,8 @@ pub struct Device {
     pub bus: String,
     /// Removable medium, USB drive or SD slot.
     pub removable: bool,
-    /// Number the kernel gives this insertion of the medium (Linux `diskseq`,
-    /// macOS registry entry ID). `None` where the system has no such number.
+    /// Number the kernel gives this insertion of the medium (Linux `diskseq`).
+    /// `None` where the system has no such number.
     pub sequence: Option<u64>,
     /// Why this drive must never be written. `None` means it is allowed.
     pub protected: Option<String>,

@@ -1,5 +1,5 @@
-//! Linux and macOS: the helper runs through sudo and talks over its standard
-//! input and output.
+//! Linux: the helper runs through sudo and talks over its standard input and
+//! output.
 
 use std::ffi::OsString;
 use std::io::{BufReader, Read, Write};
