@@ -1,6 +1,6 @@
 [package]
 name = "bananalinux-flasher"
-version = "3.0.0-dev.1"
+version = "3.0.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Flash BananaLinux and Banana Pocket images to a microSD card"

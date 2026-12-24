@@ -1,6 +1,6 @@
 name: Release
 
-# A `v*` tag runs the tests and both builds. Only when all of them pass does
+# A `v*` tag runs the tests and builds. Only when all of them pass does
 # the publish job (the only one that may write to the repository) create a
 # DRAFT release. A maintainer scans those exact files, then publishes it.
 on:
@@ -14,14 +14,12 @@ permissions:
 jobs:
   tests:
     uses: ./.github/workflows/tests.yml
-  windows:
-    uses: ./.github/workflows/build-exe.yml
-  linux:
-    uses: ./.github/workflows/build-appimage.yml
+  build:
+    uses: ./.github/workflows/rust.yml
 
   draft:
     name: Create draft release
-    needs: [tests, windows, linux]
+    needs: [tests, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -34,6 +32,7 @@ jobs:
       - name: Download the build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: release-*
           path: release
           merge-multiple: true
 
@@ -43,13 +42,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          version=$(sed -n 's/^APP_VERSION = "\([^"]*\)".*/\1/p' flash_banana.py)
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml)
           [ "v$version" = "$TAG" ] || { echo "tag $TAG != app version $version"; exit 1; }
           awk -v v="$version" '/^## /{p=($2==v)} p && !/^## /' CHANGELOG.md > notes.md
           [ -s notes.md ] || { echo "no CHANGELOG entry for $version"; exit 1; }
           cd release
-          sha256sum -c BananaLinuxFlasher.exe.sha256
-          sha256sum BananaLinuxFlasher.exe ./*.AppImage | sed 's# \./# #' | tee SHA256SUMS
+          sha256sum BananaLinuxFlasher.exe > BananaLinuxFlasher.exe.sha256
+          sha256sum BananaLinuxFlasher.exe ./*.AppImage THIRD-PARTY-NOTICES.txt | sed 's# \./# #' | tee SHA256SUMS
           gh release create "$TAG" --draft --verify-tag --title "$TAG" \
             --notes-file ../notes.md \
-            BananaLinuxFlasher.exe BananaLinuxFlasher.exe.sha256 ./*.AppImage SHA256SUMS
+            BananaLinuxFlasher.exe BananaLinuxFlasher.exe.sha256 ./*.AppImage \
+            THIRD-PARTY-NOTICES.txt SHA256SUMS

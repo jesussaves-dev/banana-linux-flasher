@@ -1,9 +1,9 @@
 name: Build Windows Executable
 
-# Build, exercise and scan `BananaLinuxFlasher.exe`. Called by release.yml for
-# tags; can also be started by hand. It never publishes anything itself.
+# Build, exercise and scan `BananaLinuxFlasher.exe`. This is the older Python
+# version; releases are built by rust.yml. Started
+# by hand only; it never publishes anything itself.
 on:
-  workflow_call:
   workflow_dispatch:
 
 permissions:

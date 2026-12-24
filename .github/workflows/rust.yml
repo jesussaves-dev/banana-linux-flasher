@@ -1,8 +1,9 @@
 name: Rust
 
-# Tests, builds and exercises the Rust version in rust/. It publishes nothing:
-# releases are still made from the Python version by release.yml.
+# Tests, builds and exercises the program in rust/. Called by release.yml for
+# tags. It never publishes anything itself.
 on:
+  workflow_call:
   push:
     paths:
       - "rust/**"
@@ -104,7 +105,7 @@ jobs:
       - name: Upload the AppImage
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-linux-appimage-unqualified
+          name: release-linux
           path: dist-rust/*.AppImage
           if-no-files-found: error
           retention-days: 14
@@ -155,7 +156,7 @@ jobs:
       - name: Upload the executable
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-windows-unqualified
+          name: release-windows
           path: dist-rust/
           if-no-files-found: error
           retention-days: 14

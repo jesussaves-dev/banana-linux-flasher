@@ -1,6 +1,42 @@
 # Changelog
 
-## 2.0.3
+## 3.0.0
+
+The flasher has been rewritten as a native program for Windows and Linux. It is
+smaller, starts faster and checks the whole card after writing.
+
+**Tested so far:** on Linux, a card for the RG DS Plus was written with a USB
+card reader and started on the handheld. On Windows, the program has only been
+tested with a virtual disk, **not yet with a real card**. If you use it on
+Windows, please report how it went, with your Windows version and card reader.
+
+New:
+
+- The whole image is read back from the card and compared before success is
+  reported.
+- An interrupted card is left unbootable, so it cannot be mistaken for a good
+  one.
+- The checksum is checked again with administrator rights, right before writing.
+  Images without a published checksum are refused.
+- More drives are protected: disks used through LVM, LUKS, RAID, btrfs, ZFS,
+  loop devices, Storage Spaces and dynamic disks. If the use of a drive cannot
+  be determined, it is refused.
+- No system tools such as `diskpart` or `dd` are started as administrator.
+- The window needs no OpenGL and no graphics driver.
+- The project is now licensed under GPL-3.0-or-later.
+
+Good to know:
+
+- Flashing includes the check of the card, so it can take longer than before.
+- The Windows program is not code-signed. SmartScreen or an antivirus may warn
+  about it. Microsoft Defender found nothing in it during the build; other
+  scanners have not been checked.
+- There is no macOS version of 3.0.0. On a Mac, run the Python version from
+  source as before.
+
+## 2.0.3 (not published)
+
+These changes apply to the Python version, which can be run from source.
 
 **Antivirus reports.** Several engines, including Microsoft Defender
 (`Trojan:Win32/Wacatac.B!ml`), report the 2.0.2 Windows executable. We checked

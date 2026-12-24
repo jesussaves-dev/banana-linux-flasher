@@ -1,9 +1,9 @@
 # Rust implementation: evaluation, design and qualification
 
-Status: **development, not qualified, not released.** The Python program
-(`flash_banana.py`) remains the released version. It stays in the repository,
-with its tests, release workflow and history, until every item under
-[Qualification](#qualification) is done.
+Status: **released as 3.0.0 by decision of the owner, before every item under
+[Qualification](#qualification) was done.** In particular, no real card has been
+written on Windows. The Python program (`flash_banana.py`) stays in the
+repository for use from source.
 
 The Rust version is for Linux and Windows. macOS is left for a later version;
 until then, Mac users run the Python program from source. Commit `98a8a27` has
@@ -165,7 +165,7 @@ building.
 
 ```bash
 scripts/build_rust.sh                 # dist-rust/BananaLinuxFlasher and notices
-APP_DIR=$PWD/dist-rust scripts/build_appimage.sh 3.0.0-dev.1 $PWD/dist-rust
+APP_DIR=$PWD/dist-rust scripts/build_appimage.sh 3.0.0 $PWD/dist-rust
 ```
 
 `rust/rust-toolchain.toml` pins the compiler and `Cargo.lock` every package.
@@ -184,20 +184,15 @@ cargo test
 Two tests that erase a loop device or virtual disk, and one that uses the
 network, are ignored unless requested. `.github/workflows/rust.yml` runs
 everything on both systems, opens the window, compares two Linux builds,
-scans the Windows program with Microsoft Defender and uploads files named
-`*-unqualified`. It publishes nothing.
+scans the Windows program with Microsoft Defender and uploads both programs. It
+publishes nothing.
 
 ## Releasing
 
-Releases still come from the Python `release.yml`. After qualification:
-
-1. Set the version in `rust/Cargo.toml` and add the `CHANGELOG.md` entry.
-2. Change `release.yml` to use the jobs of `rust.yml`, keep the comparison of
-   tag, version and changelog, and add the notices to `SHA256SUMS` and the
-   release.
-3. Push the tag. The workflow creates a draft only.
-4. Compare the draft files with a local build, scan them, then publish by hand.
-5. Remove the Python program in a separate commit after that release.
+1. Set the version in `rust/Cargo.toml` and `Cargo.lock` and add the
+   `CHANGELOG.md` entry, which becomes the release notes.
+2. Push the tag. `release.yml` runs all tests and builds and creates a draft.
+3. Check the draft files against `SHA256SUMS`, then publish by hand.
 
 ## Qualification
 
@@ -219,7 +214,7 @@ machines:
 - [x] Independent review of the destructive operations and of the fixes
 - [x] License chosen
 
-Open. Each item blocks a release:
+Open:
 
 - [ ] Flash and boot a real card on Windows 10 and Windows 11 with a USB reader,
       and on Windows and Linux with a built-in one
