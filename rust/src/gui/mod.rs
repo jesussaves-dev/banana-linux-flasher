@@ -997,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn password_is_submitted_with_enter() {
+    fn rejected_password_is_asked_again_and_escape_gives_up() {
         let mut app = app();
         flashing(&mut app);
         let State::Flashing { plan, .. } = std::mem::replace(&mut app.state, State::Idle) else {

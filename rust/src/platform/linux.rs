@@ -26,6 +26,24 @@ const BLKGETDISKSEQ: libc::c_ulong = 0x8008_1280;
 /// mounted by the system or on purpose and is left alone.
 const USER_MOUNTS: [&str; 2] = ["/media/", "/run/media/"];
 
+/// Where systems whose root is an overlay or in memory mount the disk they
+/// were started from: ostree, NixOS and the usual live systems.
+const BASE_MOUNTS: [&str; 7] = [
+    "/sysroot",
+    "/nix",
+    "/cdrom",
+    "/run/live/medium",
+    "/run/initramfs/live",
+    "/run/archiso/bootmnt",
+    "/run/miso/bootmnt",
+];
+
+/// Boot partitions are often mounted only while something uses them.
+const BOOT_MOUNTS: [&str; 3] = ["/boot", "/efi", "/boot/efi"];
+
+/// Filesystems whose files are in memory or on another computer.
+const DISKLESS: [&str; 6] = ["tmpfs", "ramfs", "nfs", "nfs4", "cifs", "smb3"];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Mount {
     number: String,
@@ -78,6 +96,9 @@ struct Snapshot {
     sys: PathBuf,
     mounts: Vec<Mount>,
     swaps: String,
+    /// Partitions and disks that belong to a ZFS pool; listed only if a ZFS
+    /// filesystem is mounted.
+    zfs: Vec<String>,
     /// Maps `/dev/...` to a kernel device name; replaced in tests.
     resolve: fn(&str) -> Option<String>,
 }
@@ -117,22 +138,93 @@ fn names(path: &Path) -> Result<Vec<String>> {
         .collect()
 }
 
+/// Block devices that udev found to belong to a ZFS pool.
+fn zfs_members(sys: &Path, udev: &Path) -> Result<Vec<String>> {
+    let mut members = Vec::new();
+    for number in names(&sys.join("dev/block"))? {
+        let record = attribute(udev.join(format!("b{number}")))?.unwrap_or_default();
+        if record.lines().any(|line| line == "E:ID_FS_TYPE=zfs_member") {
+            members.extend(numbered(sys, &number));
+        }
+    }
+    Ok(members)
+}
+
+/// The kernel name of the block device with this number.
+fn numbered(sys: &Path, number: &str) -> Option<String> {
+    let dir = fs::canonicalize(sys.join("dev/block").join(number)).ok()?;
+    Some(dir.file_name()?.to_string_lossy().into_owned())
+}
+
+/// Boot partitions that are waiting for an automatic mount.
+fn idle_boot_mounts(mounts: &[Mount]) -> impl Iterator<Item = &Mount> {
+    mounts.iter().filter(|idle| {
+        idle.kind == "autofs"
+            && BOOT_MOUNTS.iter().any(|point| idle.point == Path::new(point))
+            && !mounts.iter().any(|m| m.point == idle.point && m.kind != "autofs")
+    })
+}
+
 impl Snapshot {
     fn take() -> Result<Self> {
+        let read = || parse_mounts(&read_text(Path::new("/proc/self/mountinfo"))?);
+        let mut mounts = read()?;
+        // Opening the directory mounts it. If that fails, the partition stays
+        // idle and `protections` reports it.
+        let mut opened = false;
+        for mount in idle_boot_mounts(&mounts) {
+            opened = true;
+            drop(fs::read_dir(&mount.point));
+        }
+        if opened {
+            mounts = read()?;
+        }
+        let sys = PathBuf::from("/sys");
+        let zfs = if mounts.iter().any(|m| m.kind == "zfs") {
+            zfs_members(&sys, Path::new("/run/udev/data"))?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
-            sys: "/sys".into(),
-            mounts: parse_mounts(&read_text(Path::new("/proc/self/mountinfo"))?)?,
+            sys,
+            mounts,
             swaps: attribute("/proc/swaps".into())?.unwrap_or_default(),
+            zfs,
             resolve: kernel_name,
         })
     }
 
-    /// The physical disks below a block device: the parent of a partition, and
-    /// every member of a device-mapper or RAID device.
-    fn disks_of(&self, name: &str) -> Result<BTreeSet<String>> {
+    /// The kernel name of a block device given by its path in `/dev`.
+    fn block_device(&self, path: &str) -> Option<String> {
+        let name = path.starts_with("/dev/").then(|| (self.resolve)(path))??;
+        self.sys.join("class/block").join(&name).exists().then_some(name)
+    }
+
+    /// The block devices that hold the file behind a loop device; `None` if
+    /// they cannot be determined, empty if there are none.
+    fn backing_devices(&self, file: &str) -> Option<Vec<String>> {
+        if let Some(name) = self.block_device(file) {
+            return Some(vec![name]);
+        }
+        if file.starts_with("/dev/") && !file.starts_with("/dev/shm/") {
+            return None;
+        }
+        // Of several mounts on one directory, the last one is visible.
+        let around = self.mounts.iter().filter(|m| Path::new(file).starts_with(&m.point));
+        let mount = around.max_by_key(|m| m.point.components().count())?;
+        if DISKLESS.contains(&mount.kind.as_str()) {
+            return Some(Vec::new());
+        }
+        self.mounted_devices(mount).filter(|devices| !devices.is_empty())
+    }
+
+    /// The physical disks below block devices: the parent of a partition,
+    /// every member of a device-mapper or RAID device, and what holds the file
+    /// of a loop device. `None` if they cannot be determined.
+    fn disks_of(&self, mut todo: Vec<String>) -> Result<Option<BTreeSet<String>>> {
         let mut disks = BTreeSet::new();
         let mut seen = BTreeSet::new();
-        let mut todo = vec![name.to_owned()];
+        let nothing = todo.is_empty();
         while let Some(name) = todo.pop() {
             if !seen.insert(name.clone()) {
                 continue;
@@ -145,44 +237,50 @@ impl Snapshot {
                 todo.push(parent.ok_or_else(|| Error::msg("Unexpected sysfs layout"))?.into());
                 continue;
             }
+            if let Some(file) = attribute(dir.join("loop/backing_file"))? {
+                match self.backing_devices(&file) {
+                    None => return Ok(None),
+                    Some(below) if below.is_empty() => drop(disks.insert(name)),
+                    Some(below) => todo.extend(below),
+                }
+                continue;
+            }
             let below = names(&dir.join("slaves"))?;
             if below.is_empty() {
                 disks.insert(name);
             }
             todo.extend(below);
         }
-        Ok(disks)
+        // A loop file hidden below its own mount leads back to itself.
+        Ok((nothing || !disks.is_empty()).then_some(disks))
     }
 
-    /// The disks of a mount. `None`: it may be on a disk, but not on one that
-    /// can be determined. Virtual filesystems have an empty set.
-    fn disks_of_mount(&self, mount: &Mount) -> Result<Option<BTreeSet<String>>> {
+    /// The block devices a mount names itself. `None`: it may be on a disk,
+    /// but not on one that can be determined. Empty for virtual filesystems.
+    fn mounted_devices(&self, mount: &Mount) -> Option<Vec<String>> {
         if !mount.number.starts_with("0:") {
-            let link = self.sys.join("dev/block").join(&mount.number);
-            let Ok(dir) = fs::canonicalize(&link) else { return Ok(None) };
-            let name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
-            return self.disks_of(&name.unwrap_or_default()).map(Some);
+            return numbered(&self.sys, &mount.number).map(|name| vec![name]);
         }
         if mount.kind == "zfs" {
-            return Ok(None);
+            return Some(self.zfs.clone()).filter(|members| !members.is_empty());
+        }
+        if !mount.source.starts_with("/dev/") {
+            return Some(Vec::new());
         }
         // Btrfs and bcachefs have no device number of their own.
-        if !mount.source.starts_with("/dev/")
-            || mount.kind.starts_with("fuse.")
-            || mount.kind == "fuse"
-        {
-            return Ok(Some(BTreeSet::new()));
+        let sources = mount.source.split(':');
+        let devices: Option<Vec<_>> = sources.map(|source| self.block_device(source)).collect();
+        // FUSE programs may name anything as their source, like /dev/fuse.
+        let fuse = mount.kind == "fuse" || mount.kind.starts_with("fuse.");
+        if fuse { devices.or(Some(Vec::new())) } else { devices }
+    }
+
+    /// The disks of a mount, with the same meaning as [`Self::mounted_devices`].
+    fn disks_of_mount(&self, mount: &Mount) -> Result<Option<BTreeSet<String>>> {
+        match self.mounted_devices(mount) {
+            Some(devices) => self.disks_of(devices),
+            None => Ok(None),
         }
-        let mut disks = BTreeSet::new();
-        for source in mount.source.split(':') {
-            match (self.resolve)(source) {
-                Some(name) if self.sys.join("class/block").join(&name).exists() => {
-                    disks.extend(self.disks_of(&name)?)
-                }
-                _ => return Ok(None),
-            }
-        }
-        Ok(Some(disks))
     }
 
     fn mounts_on(&self, disk: &str) -> Result<Vec<&Mount>> {
@@ -195,20 +293,30 @@ impl Snapshot {
         Ok(found)
     }
 
-    /// Reasons to protect disks, and whether some use could not be located.
-    fn protections(&self) -> Result<(BTreeMap<String, String>, bool)> {
+    /// Reasons to protect single disks, and a reason to protect all of them if
+    /// something in use could not be located.
+    fn protections(&self) -> Result<(BTreeMap<String, String>, Option<String>)> {
+        let lost = |what: &str| Some(format!("the drive of {what} could not be determined"));
         let mut reasons = BTreeMap::new();
-        let mut unknown = false;
+        let mut unknown = None;
         let mut root_found = false;
+        for mount in idle_boot_mounts(&self.mounts) {
+            unknown = lost(&mount.point.to_string_lossy());
+        }
         for mount in &self.mounts {
             let Some(disks) = self.disks_of_mount(mount)? else {
-                unknown = true;
+                unknown = lost(&mount.point.to_string_lossy());
                 continue;
             };
             let is_root = mount.point == Path::new("/");
-            root_found |= is_root && !disks.is_empty();
-            let by_user =
-                USER_MOUNTS.iter().any(|dir| mount.point.to_string_lossy().starts_with(dir));
+            let is_base = is_root || BASE_MOUNTS.iter().any(|dir| mount.point == Path::new(dir));
+            root_found |= is_base
+                && disks
+                    .iter()
+                    .any(|disk| self.sys.join("block").join(disk).join("device").exists());
+            // Unmounting a ZFS filesystem does not release its pool.
+            let by_user = mount.kind != "zfs"
+                && USER_MOUNTS.iter().any(|dir| mount.point.to_string_lossy().starts_with(dir));
             for disk in disks {
                 if is_root {
                     reasons.insert(disk, "it holds the running system".to_owned());
@@ -226,29 +334,51 @@ impl Snapshot {
                 continue;
             }
             let path = String::from_utf8_lossy(&unescape(path)).into_owned();
-            match (self.resolve)(&path) {
-                Some(name) => {
-                    for disk in self.disks_of(&name)? {
+            let disks = match self.block_device(&path) {
+                Some(name) => self.disks_of(vec![name])?,
+                None => None,
+            };
+            match disks {
+                Some(disks) => {
+                    for disk in disks {
                         reasons.entry(disk).or_insert_with(|| "it is used as swap space".into());
                     }
                 }
-                None => unknown = true,
+                None => unknown = lost(&path),
+            }
+        }
+        // The kernel lets a disk be written that a loop device makes available.
+        for name in names(&self.sys.join("block"))? {
+            let file = attribute(self.sys.join("block").join(&name).join("loop/backing_file"))?;
+            if !file.is_some_and(|file| file.starts_with("/dev/")) {
+                continue;
+            }
+            match self.disks_of(vec![name.clone()])? {
+                Some(disks) => {
+                    for disk in disks {
+                        reasons.entry(disk).or_insert_with(|| format!("it is in use by {name}"));
+                    }
+                }
+                None => unknown = lost(&name),
             }
         }
         // The mount table names only one member of a multi-device btrfs.
         for uuid in names(&self.sys.join("fs/btrfs"))? {
             let members = names(&self.sys.join("fs/btrfs").join(uuid).join("devices"))?;
             if members.len() > 1 {
-                for member in members {
-                    for disk in self.disks_of(&member)? {
-                        reasons
-                            .entry(disk)
-                            .or_insert_with(|| "it is part of a btrfs volume".into());
+                match self.disks_of(members)? {
+                    Some(disks) => {
+                        for disk in disks {
+                            reasons
+                                .entry(disk)
+                                .or_insert_with(|| "it is part of a btrfs volume".into());
+                        }
                     }
+                    None => unknown = lost("a btrfs volume"),
                 }
             }
         }
-        Ok((reasons, unknown || !root_found))
+        Ok((reasons, if root_found { unknown } else { lost("the running system") }))
     }
 
     fn devices(&self) -> Result<Vec<Device>> {
@@ -312,12 +442,13 @@ impl Snapshot {
             if protected.is_none() && !holders.is_empty() {
                 protected = Some(format!("it is in use by {}", holders.join(", ")));
             }
+            if protected.is_none() {
+                protected.clone_from(&unknown);
+            }
             if protected.is_none() && !removable {
-                if unknown {
-                    protected = Some("the system disk could not be determined".into());
-                } else if let Some(mount) = self.mounts_on(&name)?.first() {
-                    protected = Some(format!("it is mounted at {}", mount.point.display()));
-                }
+                let mounts = self.mounts_on(&name)?;
+                protected =
+                    mounts.first().map(|m| format!("it is mounted at {}", m.point.display()));
             }
             if protected.is_none() && attribute(dir.join("ro"))?.as_deref() == Some("1") {
                 protected = Some("it is write-protected".into());
@@ -378,14 +509,18 @@ pub struct Drive {
 }
 
 pub fn open_drive(device: &Device) -> Result<Drive> {
-    let path = Path::new(&device.path);
     let name = device
         .path
         .strip_prefix("/dev/")
         .filter(|n| !n.is_empty() && !n.contains('/'))
         .ok_or_else(|| Error::msg(format!("{} is not a drive.", device.path)))?;
 
-    for point in unmount_order(&Snapshot::take()?.mounts_on(name)?) {
+    // One snapshot decides whether the disk may be written and what is
+    // unmounted, so nothing else can be released. The caller has already
+    // decided about fixed disks.
+    let before = Snapshot::take()?;
+    device::revalidate(device, &before.devices()?, true)?;
+    for point in unmount_order(&before.mounts_on(name)?) {
         let target = cstring(&point).map_err(|e| Error::io("Invalid mount point", e))?;
         // SAFETY: `target` is a valid C string.
         patiently(4, || check(unsafe { libc::umount2(target.as_ptr(), libc::UMOUNT_NOFOLLOW) }))
@@ -399,10 +534,18 @@ pub fn open_drive(device: &Device) -> Result<Drive> {
                 )
             })?;
     }
+    let drive = open_exclusive(device, name)?;
+    // Compares the model and serial number again now that the disk is held.
+    device::revalidate(device, &list_devices()?, true)?;
+    Ok(drive)
+}
 
+fn open_exclusive(device: &Device, name: &str) -> Result<Drive> {
+    let path = Path::new(&device.path);
     let failed = |e| Error::io(format!("Cannot open {} for writing", device.path), e);
     // O_EXCL makes the kernel refuse a disk of which any part is mounted, used
-    // as swap or claimed by RAID or LVM, even if the checks above missed it.
+    // as swap or claimed by RAID or LVM, even if the checks before missed it.
+    // Loop devices do not claim the disk they are on.
     let file = File::options()
         .read(true)
         .write(true)
@@ -545,6 +688,7 @@ mod tests {
                 sys: self.0.path().into(),
                 mounts: parse_mounts(&text).unwrap(),
                 swaps: format!("Filename Type Size Used Priority\n{swaps}"),
+                zfs: zfs_members(self.0.path(), &self.0.path().join("udev")).unwrap(),
                 resolve: |source| Some(source.rsplit('/').next()?.to_owned()),
             }
         }
@@ -622,8 +766,117 @@ mod tests {
         assert_eq!(reason(&snapshot, "sdb"), None);
     }
 
+    /// Adds a loop device with one partition on top of `file`.
+    fn add_loop(sys: &Sys, file: &str) {
+        sys.mapped("loop0", "7:0", &[]);
+        let dir = "devices/virtual/block/loop0";
+        sys.write(&format!("{dir}/loop/backing_file"), &format!("{file}\n"));
+        sys.write(&format!("{dir}/loop0p1/partition"), "1\n");
+        sys.link(&format!("{dir}/loop0p1"), "loop0p1", "259:9");
+    }
+
     #[test]
-    fn unknown_root_protects_every_fixed_disk() {
+    fn disk_behind_a_loop_device_is_protected() {
+        let mounted = ("259:9", "/mnt/backup", "ext4", "/dev/loop0p1");
+        for file in ["/dev/sdb", "/dev/sdb1"] {
+            let sys = usual();
+            add_loop(&sys, file);
+            assert!(reason(&sys.snapshot(&[ROOT, mounted], ""), "sdb").unwrap().contains("/mnt"));
+            assert!(reason(&sys.snapshot(&[ROOT], ""), "sdb").unwrap().contains("loop0"));
+        }
+
+        // An image file on the card, or on the system disk.
+        let card = ("8:17", "/media/tom/CARD", "vfat", "/dev/sdb1");
+        let sys = usual();
+        add_loop(&sys, "/media/tom/CARD/disk.img");
+        let snapshot = sys.snapshot(&[ROOT, card, mounted], "");
+        assert!(reason(&snapshot, "sdb").unwrap().contains("/mnt/backup"));
+        let sys = usual();
+        add_loop(&sys, "/var/lib/snapd/snaps/core.snap");
+        assert_eq!(reason(&sys.snapshot(&[ROOT, mounted], ""), "sdb"), None);
+        let sys = usual();
+        add_loop(&sys, "/tmp/disk.img");
+        let tmp = ("0:33", "/tmp", "tmpfs", "tmpfs");
+        assert_eq!(reason(&sys.snapshot(&[ROOT, tmp, mounted], ""), "sdb"), None);
+    }
+
+    #[test]
+    fn loop_device_without_a_known_disk_protects_everything() {
+        // A missing device, a file that is out of reach, one in an overlay, and
+        // one that its own mount hides.
+        for (file, point, kind) in [
+            ("/dev/gone", "/mnt", "ext4"),
+            ("(unreachable)/disk.img", "/mnt", "ext4"),
+            ("/layers/disk.img", "/mnt", "ext4"),
+            ("/mnt/disk.img", "/mnt", "ext4"),
+        ] {
+            let sys = usual();
+            add_loop(&sys, file);
+            let layers = ("0:34", "/layers", "overlay", "overlay");
+            let snapshot = sys.snapshot(&[ROOT, layers, ("259:9", point, kind, "x")], "");
+            assert!(reason(&snapshot, "sdb").unwrap().contains("determined"), "{file}");
+        }
+        // Root on a loop device in memory names no physical disk.
+        let sys = usual();
+        add_loop(&sys, "/dev/shm/root.img");
+        let shm = ("0:35", "/dev/shm", "tmpfs", "tmpfs");
+        let snapshot = sys.snapshot(&[shm, ("259:9", "/", "squashfs", "/dev/loop0p1")], "");
+        assert!(reason(&snapshot, "sda").unwrap().contains("running system"));
+        assert!(reason(&snapshot, "sdb").unwrap().contains("determined"));
+    }
+
+    #[test]
+    fn zfs_pools_are_traced_to_their_disks() {
+        let sys = usual();
+        sys.write("udev/b8:17", "S:disk/x\nE:ID_FS_TYPE=zfs_member\n");
+        let pool = ("0:40", "/media/tank", "zfs", "tank");
+        assert!(reason(&sys.snapshot(&[ROOT, pool], ""), "sdb").unwrap().contains("/media/tank"));
+
+        let sys = usual();
+        sys.write("udev/b8:2", "E:ID_FS_TYPE=zfs_member\n");
+        sys.write("udev/b8:17", "E:ID_FS_TYPE=vfat\n");
+        let snapshot = sys.snapshot(&[("0:30", "/", "zfs", "tank/root")], "");
+        assert!(reason(&snapshot, "sda").unwrap().contains("running system"));
+        assert_eq!(reason(&snapshot, "sdb"), None);
+    }
+
+    #[test]
+    fn idle_boot_partition_protects_everything_until_it_is_mounted() {
+        let sys = usual();
+        let idle = ("0:45", "/boot", "autofs", "systemd-1");
+        let snapshot = sys.snapshot(&[ROOT, idle], "");
+        assert!(reason(&snapshot, "sdb").unwrap().contains("/boot could not be determined"));
+        let mounted = ("8:17", "/boot", "vfat", "/dev/sdb1");
+        assert_eq!(
+            reason(&sys.snapshot(&[ROOT, idle, mounted], ""), "sdb").unwrap(),
+            "it is mounted at /boot"
+        );
+        let other = ("0:46", "/net", "autofs", "auto.net");
+        assert_eq!(reason(&sys.snapshot(&[ROOT, other], ""), "sdb"), None);
+    }
+
+    #[test]
+    fn overlay_systems_are_located_by_their_base() {
+        let sys = usual();
+        let overlay = ("0:31", "/", "overlay", "composefs");
+        let snapshot = sys.snapshot(&[overlay, ("8:2", "/sysroot", "xfs", "/dev/sda2")], "");
+        assert!(reason(&snapshot, "sda").is_some());
+        assert_eq!(reason(&snapshot, "sdb"), None);
+        let snapshot = sys.snapshot(&[overlay, ("8:17", "/cdrom", "vfat", "/dev/sdb1")], "");
+        assert!(reason(&snapshot, "sdb").unwrap().contains("/cdrom"));
+    }
+
+    #[test]
+    fn fuse_mounts_of_a_disk_belong_to_it() {
+        let sys = usual();
+        let card = ("0:50", "/mnt/x", "fuse.exfat", "/dev/sdb1");
+        let other = ("0:51", "/mnt/y", "fuse.portal", "/dev/fuse");
+        assert!(reason(&sys.snapshot(&[ROOT, card], ""), "sdb").unwrap().contains("/mnt/x"));
+        assert_eq!(reason(&sys.snapshot(&[ROOT, other], ""), "sdb"), None);
+    }
+
+    #[test]
+    fn unknown_root_protects_every_disk() {
         let sys = usual();
         for root in [
             ("0:30", "/", "zfs", "tank/root"),
@@ -632,6 +885,7 @@ mod tests {
         ] {
             let snapshot = sys.snapshot(&[root], "");
             assert!(reason(&snapshot, "sda").unwrap().contains("could not be determined"));
+            assert!(reason(&snapshot, "sdb").unwrap().contains("could not be determined"));
         }
         let known_root_unknown_other = sys.snapshot(&[ROOT, ("0:40", "/tank", "zfs", "tank")], "");
         sys.disk("pci/ata3", "sdd", "8:48", &[]);
@@ -701,10 +955,10 @@ mod tests {
     #[test]
     fn this_computer_protects_its_own_root() {
         // Uses the real system, read-only. Containers may hide the root disk;
-        // then every fixed disk has to be protected.
+        // then every disk has to be protected.
         let snapshot = Snapshot::take().unwrap();
         let (reasons, unknown) = snapshot.protections().unwrap();
-        assert!(unknown || reasons.values().any(|r| r.contains("running system")));
+        assert!(unknown.is_some() || reasons.values().any(|r| r.contains("running system")));
     }
 
     #[test]
@@ -743,10 +997,11 @@ mod tests {
 
         let mut swapped = device.clone();
         swapped.sequence = device.sequence.map(|s| s + 1);
-        assert!(open_drive(&swapped).is_err());
+        assert!(open_exclusive(&swapped, name).is_err());
+        assert!(open_drive(&device).is_err(), "loop devices are never offered");
 
-        let mut drive = open_drive(&device).unwrap();
-        assert!(open_drive(&device).is_err(), "a second exclusive open must fail");
+        let mut drive = open_exclusive(&device, name).unwrap();
+        assert!(open_exclusive(&device, name).is_err(), "a second exclusive open must fail");
         crate::engine::flash(&mut drive, &mut image, &manifest, &ctl).unwrap();
         drop(drive);
         let mut back = vec![0; raw.len()];

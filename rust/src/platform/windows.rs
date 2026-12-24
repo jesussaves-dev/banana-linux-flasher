@@ -24,17 +24,21 @@ use windows_sys::Win32::Storage::FileSystem::{
     BusTypeAta, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeNvme, BusTypeRAID, BusTypeSata,
     BusTypeScsi, BusTypeSd, BusTypeSpaces, BusTypeUsb, BusTypeVirtual,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstVolumeW,
-    FindNextVolumeW, FindVolumeClose,
+    FindNextVolumeW, FindVolumeClose, GetVolumePathNamesForVolumeNameW, PARTITION_LDM_DATA_GUID,
+    PARTITION_LDM_METADATA_GUID, PARTITION_SPACES_DATA_GUID, PARTITION_SPACES_GUID,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
-    FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
-    IOCTL_DISK_IS_WRITABLE, IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_GET_DEVICE_NUMBER,
-    IOCTL_STORAGE_QUERY_PROPERTY,
+    DISK_ATTRIBUTE_OFFLINE, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
+    IOCTL_DISK_GET_DISK_ATTRIBUTES, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+    IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_IS_WRITABLE, IOCTL_DISK_UPDATE_PROPERTIES,
+    IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_SPACES,
+    PARTITION_SPACES_DATA, PARTITION_STYLE_GPT, PARTITION_STYLE_MBR, PARTITION_STYLE_RAW,
 };
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::core::GUID;
 
 use crate::device::{self, Device};
 use crate::engine::Target;
@@ -46,6 +50,8 @@ const MAX_DRIVES: u32 = 128;
 const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
 /// Device type of disks in STORAGE_DEVICE_NUMBER.
 const FILE_DEVICE_DISK: u32 = 7;
+/// MBR partition type of dynamic disks.
+const PARTITION_LDM: u32 = 0x42;
 /// How often one write is repeated, half a second apart.
 const WRITE_RETRIES: u32 = 8;
 
@@ -96,7 +102,9 @@ fn open(path: &str, access: u32) -> io::Result<File> {
 
 /// Sends a control code and returns the bytes it answers with.
 fn control(file: &File, code: u32, input: &[u8]) -> io::Result<Vec<u8>> {
-    let mut out = [0u64; 512]; // Aligned for every structure used here.
+    // Aligned for every structure used here, and large enough for the layout
+    // of a drive with 128 partitions.
+    let mut out = [0u64; 2560];
     let mut returned = 0;
     // SAFETY: both buffers are valid for the lengths given, and the handle is
     // synchronous, so nothing is written after the call returns.
@@ -195,6 +203,68 @@ fn identify(drive: &File) -> io::Result<Option<Identity>> {
     parse_descriptor(&descriptor, size).map(Some).ok_or_else(malformed)
 }
 
+/// What the partition table of a drive tells about its use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Layout {
+    partitions: bool,
+    /// Member of a storage pool or a dynamic volume, which Windows does not
+    /// list as a volume on this drive.
+    pooled: bool,
+}
+
+/// Interprets a DRIVE_LAYOUT_INFORMATION_EX.
+fn parse_layout(data: &[u8]) -> Option<Layout> {
+    let gpt = [
+        PARTITION_SPACES_GUID,
+        PARTITION_SPACES_DATA_GUID,
+        PARTITION_LDM_DATA_GUID,
+        PARTITION_LDM_METADATA_GUID,
+    ];
+    let mut layout = Layout { partitions: false, pooled: false };
+    let style = u32_at(data, 0)? as i32;
+    if style == PARTITION_STYLE_RAW {
+        return Some(layout);
+    }
+    let count = u32_at(data, 4)? as usize;
+    for i in 0..count {
+        // PARTITION_INFORMATION_EX: 144 bytes, the partition type at 32.
+        let start = i.checked_mul(144)?.checked_add(48)?;
+        let kind = data.get(start..start.checked_add(144)?)?.get(32..48)?;
+        if style == PARTITION_STYLE_MBR {
+            let kind = u32::from(kind[0]);
+            layout.partitions |= kind != 0; // Unused entries are listed as well.
+            layout.pooled |=
+                [PARTITION_SPACES, PARTITION_SPACES_DATA, PARTITION_LDM].contains(&kind);
+        } else if style == PARTITION_STYLE_GPT {
+            layout.partitions = true;
+            layout.pooled |= gpt.iter().any(|guid| guid_bytes(guid) == kind);
+        } else {
+            return None;
+        }
+    }
+    Some(layout)
+}
+
+fn guid_bytes(guid: &GUID) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    bytes[..4].copy_from_slice(&guid.data1.to_le_bytes());
+    bytes[4..6].copy_from_slice(&guid.data2.to_le_bytes());
+    bytes[6..8].copy_from_slice(&guid.data3.to_le_bytes());
+    bytes[8..].copy_from_slice(&guid.data4);
+    bytes
+}
+
+fn layout_of(drive: &File) -> Option<Layout> {
+    parse_layout(&control(drive, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[]).ok()?)
+}
+
+/// Whether Windows leaves the drive alone; `None` if it does not say.
+fn is_offline(drive: &File) -> Option<bool> {
+    // GET_DISK_ATTRIBUTES: the attributes are a u64 at 8.
+    let data = control(drive, IOCTL_DISK_GET_DISK_ATTRIBUTES, &[]).ok()?;
+    Some(u32_at(&data, 8)? & DISK_ATTRIBUTE_OFFLINE as u32 != 0)
+}
+
 /// Names of all volumes, without the trailing backslash that would open the
 /// root directory instead of the volume.
 fn volume_names() -> io::Result<Vec<String>> {
@@ -219,14 +289,43 @@ fn volume_names() -> io::Result<Vec<String>> {
 
 /// The disks of a volume; empty for optical drives and empty card readers.
 fn disks_of(name: &str) -> Result<BTreeSet<u32>> {
-    /// The volume disappeared, or its reader is empty.
-    const GONE: [u32; 4] = [2, 3, 1112, ERROR_NOT_READY];
+    const NOT_FOUND: [u32; 2] = [2, 3];
+    const EMPTY: [u32; 2] = [1112, ERROR_NOT_READY];
     const NOT_ON_DISK: [u32; 2] = [ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED];
+    // A volume that disappeared since it was listed is on no drive.
+    let gone = || volume_names().is_ok_and(|names| names.iter().all(|n| n != name));
     match open(name, 0).and_then(|volume| volume_disks(&volume)) {
         Ok(disks) => Ok(disks),
-        Err(e) if is_code(&e, &GONE) || is_code(&e, &NOT_ON_DISK) => Ok(BTreeSet::new()),
+        Err(e) if is_code(&e, &EMPTY) || is_code(&e, &NOT_ON_DISK) => Ok(BTreeSet::new()),
+        Err(e) if is_code(&e, &NOT_FOUND) && gone() => Ok(BTreeSet::new()),
         Err(e) => Err(Error::io(format!("Cannot determine the drive of {name}"), e)),
     }
+}
+
+/// Splits a list of strings that ends with an empty one.
+fn parse_list(text: &[u16]) -> impl Iterator<Item = String> {
+    text.split(|c| *c == 0).take_while(|part| !part.is_empty()).map(String::from_utf16_lossy)
+}
+
+fn is_drive_root(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':', b'\\'] if letter.is_ascii_alphabetic())
+}
+
+/// Whether a volume is, or may be, mounted in a folder. That is set up on
+/// purpose, unlike the drive letter every card gets.
+fn in_folder(name: &str) -> bool {
+    let mut buffer = [0u16; 4096];
+    let mut returned = 0;
+    // SAFETY: the name is terminated and the buffer valid for the length given.
+    let ok = unsafe {
+        GetVolumePathNamesForVolumeNameW(
+            wide(format!(r"{name}\")).as_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            &mut returned,
+        )
+    };
+    ok == 0 || parse_list(&buffer).any(|path| !is_drive_root(&path))
 }
 
 /// Drives that hold Windows or the partition it boots from. Any doubt is an
@@ -268,36 +367,76 @@ fn system_disks() -> Result<BTreeSet<u32>> {
     Ok(disks)
 }
 
-/// Why `number` must not be written, given the drives of every volume.
-fn protection(
-    number: u32,
-    removable: bool,
-    system: &BTreeSet<u32>,
-    volumes: &BTreeMap<String, BTreeSet<u32>>,
-) -> Option<String> {
-    if system.contains(&number) {
-        return Some("it holds the running system".into());
-    }
-    let mut own = volumes.values().filter(|disks| disks.contains(&number)).peekable();
-    if own.peek().is_some() && !removable {
-        return Some("it is an internal drive with existing volumes".into());
-    }
-    own.any(|disks| disks.len() > 1).then(|| "it is part of a volume on several drives".into())
+struct Volume {
+    disks: BTreeSet<u32>,
+    in_folder: bool,
 }
 
-fn volumes() -> Result<BTreeMap<String, BTreeSet<u32>>> {
-    let names = volume_names().map_err(|e| Error::io("Cannot list the volumes", e))?;
-    names.into_iter().map(|name| disks_of(&name).map(|disks| (name, disks))).collect()
+/// Everything on this computer that decides whether a drive is in use.
+struct Usage {
+    system: BTreeSet<u32>,
+    volumes: Vec<Volume>,
+}
+
+impl Usage {
+    fn query() -> Result<Self> {
+        let system = system_disks()?;
+        let names = volume_names().map_err(|e| Error::io("Cannot list the volumes", e))?;
+        let volume =
+            |name: String| Ok(Volume { disks: disks_of(&name)?, in_folder: in_folder(&name) });
+        Ok(Self { system, volumes: names.into_iter().map(volume).collect::<Result<_>>()? })
+    }
+
+    /// Why drive `number` must not be written.
+    fn protection(
+        &self,
+        number: u32,
+        removable: bool,
+        layout: Option<Layout>,
+        offline: Option<bool>,
+    ) -> Option<&'static str> {
+        if self.system.contains(&number) {
+            return Some("it holds the running system");
+        }
+        let own = || self.volumes.iter().filter(|volume| volume.disks.contains(&number));
+        if own().any(|volume| volume.disks.len() > 1) {
+            return Some("it is part of a volume on several drives");
+        }
+        if layout.is_some_and(|layout| layout.pooled) {
+            return Some("it is part of a storage pool or a dynamic volume");
+        }
+        if own().any(|volume| volume.in_folder) {
+            return Some("it is mounted in a folder");
+        }
+        if removable {
+            return None;
+        }
+        if own().next().is_some() {
+            return Some("it is an internal drive with existing volumes");
+        }
+        match (layout, offline) {
+            (Some(Layout { partitions: false, .. }), Some(false)) => None,
+            (Some(Layout { partitions: true, .. }), _) => {
+                Some("it is an internal drive with existing partitions")
+            }
+            (_, Some(true)) => Some("it is an internal drive that is offline"),
+            _ => Some("it is an internal drive whose use could not be determined"),
+        }
+    }
+
+    fn protection_of(&self, number: u32, drive: &File, removable: bool) -> Option<&'static str> {
+        self.protection(number, removable, layout_of(drive), is_offline(drive))
+    }
 }
 
 pub fn list_devices() -> Result<Vec<Device>> {
-    let system = system_disks()?;
-    let volumes = volumes()?;
+    let usage = Usage::query()?;
     let mut devices = Vec::new();
     for number in 0..MAX_DRIVES {
         let path = format!("{DRIVE}{number}");
         // A drive that cannot be examined is not offered.
-        let Ok(Some(drive)) = open(&path, 0).and_then(|file| identify(&file)) else { continue };
+        let Ok(file) = open(&path, 0) else { continue };
+        let Ok(Some(drive)) = identify(&file) else { continue };
         devices.push(Device {
             path,
             size: drive.size,
@@ -306,7 +445,7 @@ pub fn list_devices() -> Result<Vec<Device>> {
             bus: drive.bus.into(),
             removable: drive.removable,
             sequence: None,
-            protected: protection(number, drive.removable, &system, &volumes),
+            protected: usage.protection_of(number, &file, drive.removable).map(Into::into),
         });
     }
     device::sort(&mut devices);
@@ -366,31 +505,54 @@ pub struct Drive {
 }
 
 pub fn open_drive(device: &Device) -> Result<Drive> {
+    open_unless(device, |number, file| {
+        Ok(Usage::query()?.protection_of(number, file, device.removable))
+    })
+}
+
+/// Opens and locks a drive unless `protection` names a reason not to.
+fn open_unless(
+    device: &Device,
+    protection: impl FnOnce(u32, &File) -> Result<Option<&'static str>>,
+) -> Result<Drive> {
     let number = drive_number(&device.path)
         .ok_or_else(|| Error::msg(format!("{} is not a drive.", device.path)))?;
     let failed = |e| Error::io(format!("Cannot open {} for writing", device.path), e);
     let file = open(&device.path, GENERIC_READ | GENERIC_WRITE).map_err(failed)?;
 
-    let mut locks = Locks { number, held: BTreeMap::new() };
-    locks.extend()?;
-
-    // Everything below asks the handle that will be written to.
-    let answer = control(&file, IOCTL_STORAGE_GET_DEVICE_NUMBER, &[]).map_err(failed)?;
-    let same_number =
-        u32_at(&answer, 0) == Some(FILE_DEVICE_DISK) && u32_at(&answer, 4) == Some(number);
-    let expected = |now: &Identity| {
-        now.size == device.size
-            && now.model == device.model
-            && now.serial == device.serial
-            && now.bus == device.bus
-            && now.removable == device.removable
-    };
-    if !same_number || !identify(&file).map_err(failed)?.as_ref().is_some_and(expected) {
-        return Err(Error::msg(format!(
+    // Asks the handle that will be written to.
+    let check = || {
+        let answer = control(&file, IOCTL_STORAGE_GET_DEVICE_NUMBER, &[]).map_err(failed)?;
+        let same_number =
+            u32_at(&answer, 0) == Some(FILE_DEVICE_DISK) && u32_at(&answer, 4) == Some(number);
+        let expected = |now: &Identity| {
+            now.size == device.size
+                && now.model == device.model
+                && now.serial == device.serial
+                && now.bus == device.bus
+                && now.removable == device.removable
+        };
+        if same_number && identify(&file).map_err(failed)?.as_ref().is_some_and(expected) {
+            return Ok(());
+        }
+        Err(Error::msg(format!(
             "{} is no longer the selected drive. Nothing was written.",
+            device.path
+        )))
+    };
+
+    check()?;
+    if let Some(reason) = protection(number, &file)? {
+        return Err(Error::msg(format!(
+            "{} is protected: {reason}. Nothing was written.",
             device.path
         )));
     }
+    let mut locks = Locks { number, held: BTreeMap::new() };
+    locks.extend()?;
+
+    // Locking takes a while; the card may have been exchanged.
+    check()?;
     if system_disks()?.contains(&number) {
         return Err(Error::msg("This drive holds the running system. Nothing was written."));
     }
@@ -521,16 +683,24 @@ mod tests {
         assert_eq!(parse_descriptor(&data[..20], 5), None);
     }
 
+    const BLANK: Option<Layout> = Some(Layout { partitions: false, pooled: false });
+    const USED: Option<Layout> = Some(Layout { partitions: true, pooled: false });
+    const POOLED: Option<Layout> = Some(Layout { partitions: true, pooled: true });
+
     #[test]
     fn system_spanned_and_internal_drives_are_protected() {
-        let volumes = BTreeMap::from([
-            ("c".to_owned(), set(&[0])),
-            ("d".to_owned(), set(&[2])),
-            ("span".to_owned(), set(&[3, 4])),
-            ("card".to_owned(), set(&[5])),
-        ]);
-        let system = set(&[0, 1]);
-        let reason = |n, removable| protection(n, removable, &system, &volumes);
+        let volume = |disks: &[u32], in_folder| Volume { disks: set(disks), in_folder };
+        let usage = Usage {
+            system: set(&[0, 1]),
+            volumes: vec![
+                volume(&[0], false),
+                volume(&[2], false),
+                volume(&[3, 4], false),
+                volume(&[5], false),
+                volume(&[7], true),
+            ],
+        };
+        let reason = |n, removable| usage.protection(n, removable, BLANK, Some(false));
         assert!(reason(0, false).unwrap().contains("system"));
         assert!(reason(1, true).unwrap().contains("system"));
         assert!(reason(2, false).unwrap().contains("internal"));
@@ -538,6 +708,80 @@ mod tests {
         assert!(reason(4, true).unwrap().contains("several"));
         assert_eq!(reason(5, true), None);
         assert_eq!(reason(6, false), None);
+        assert!(reason(7, true).unwrap().contains("folder"));
+
+        // Drives without any volume.
+        let reason = |removable, layout, offline| usage.protection(6, removable, layout, offline);
+        assert!(reason(true, POOLED, Some(false)).unwrap().contains("pool"));
+        assert!(reason(false, POOLED, Some(false)).unwrap().contains("pool"));
+        assert_eq!(reason(true, USED, Some(false)), None);
+        assert_eq!(reason(true, None, None), None);
+        assert!(reason(false, USED, Some(false)).unwrap().contains("partitions"));
+        assert!(reason(false, BLANK, Some(true)).unwrap().contains("offline"));
+        assert!(reason(false, BLANK, None).unwrap().contains("determined"));
+        assert!(reason(false, None, Some(false)).unwrap().contains("determined"));
+    }
+
+    fn layout(style: i32, kinds: &[[u8; 16]]) -> Vec<u8> {
+        let mut data = vec![0; 48];
+        data[0] = style as u8;
+        data[4] = kinds.len() as u8;
+        for kind in kinds {
+            data.extend([0; 32]);
+            data.extend(kind);
+            data.extend([0; 96]);
+        }
+        data
+    }
+
+    #[test]
+    fn partition_tables_reveal_pools_and_dynamic_disks() {
+        let mbr = |kind: u8| {
+            let mut entry = [0; 16];
+            entry[0] = kind;
+            entry
+        };
+        let table = |style, kinds: &[[u8; 16]]| parse_layout(&layout(style, kinds));
+        assert_eq!(table(PARTITION_STYLE_RAW, &[]), BLANK);
+        assert_eq!(table(PARTITION_STYLE_MBR, &[mbr(0); 4]), BLANK);
+        assert_eq!(table(PARTITION_STYLE_MBR, &[mbr(0x0C), mbr(0)]), USED);
+        for kind in [0x42, 0xE7, 0xD7] {
+            assert_eq!(table(PARTITION_STYLE_MBR, &[mbr(0x07), mbr(kind)]), POOLED);
+        }
+        // As on disk: E75CAF8F-F680-4CEE-AFA3-B001E56EFC2D.
+        let spaces = [
+            0x8F, 0xAF, 0x5C, 0xE7, 0x80, 0xF6, 0xEE, 0x4C, 0xAF, 0xA3, 0xB0, 0x01, 0xE5, 0x6E,
+            0xFC, 0x2D,
+        ];
+        assert_eq!(table(PARTITION_STYLE_GPT, &[[1; 16], spaces]), POOLED);
+        assert_eq!(table(PARTITION_STYLE_GPT, &[guid_bytes(&PARTITION_LDM_DATA_GUID)]), POOLED);
+        assert_eq!(table(PARTITION_STYLE_GPT, &[[1; 16]]), USED);
+        assert_eq!(table(9, &[[1; 16]]), None);
+        let cut = layout(PARTITION_STYLE_GPT, &[[1; 16]]);
+        assert_eq!(parse_layout(&cut[..150]), None);
+        assert_eq!(parse_layout(&[]), None);
+    }
+
+    #[test]
+    fn layout_matches_the_system_structures() {
+        use windows_sys::Win32::System::Ioctl::{
+            DRIVE_LAYOUT_INFORMATION_EX, GET_DISK_ATTRIBUTES, PARTITION_INFORMATION_EX,
+        };
+        assert_eq!(std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry), 48);
+        assert_eq!(size_of::<PARTITION_INFORMATION_EX>(), 144);
+        assert_eq!(std::mem::offset_of!(PARTITION_INFORMATION_EX, Anonymous), 32);
+        assert_eq!(std::mem::offset_of!(GET_DISK_ATTRIBUTES, Attributes), 8);
+    }
+
+    #[test]
+    fn only_drive_letters_are_ordinary_mount_points() {
+        let list = |text: &str| parse_list(&wide(text)).collect::<Vec<_>>();
+        assert_eq!(list("E:\\\0C:\\Data\\\0"), [r"E:\", r"C:\Data\"]);
+        assert_eq!(list(""), [""; 0]);
+        assert!(is_drive_root(r"E:\"));
+        for path in [r"C:\Data\", "E:", r"\\?\", ""] {
+            assert!(!is_drive_root(path), "{path}");
+        }
     }
 
     #[test]
@@ -613,7 +857,9 @@ mod tests {
         assert!(flushed(Err(code(1117))).is_err());
     }
 
-    /// CI only, elevated: `BANANA_TEST_DEVICE` names a disposable blank VHDX.
+    /// CI only, elevated: `BANANA_TEST_DEVICE` names a disposable VHDX with a
+    /// mounted volume. Virtual disks count as internal, so the protection is
+    /// checked first and then left out to reach the locks.
     #[test]
     #[ignore = "erases the drive named in BANANA_TEST_DEVICE"]
     fn flashes_a_virtual_disk() {
@@ -625,7 +871,8 @@ mod tests {
         assert!(devices.iter().any(|d| d.protected.as_ref().is_some_and(|r| r.contains("system"))));
         let device = devices.into_iter().find(|d| d.path == path).expect("listed");
         assert_eq!(device.bus, "virtual", "only virtual disks are accepted");
-        assert_eq!(device.protected, None);
+        assert!(device.protected.as_ref().unwrap().contains("existing volumes"));
+        assert!(open_drive(&device).is_err());
 
         let raw = image_tests::sample(5 * CHUNK + 1234);
         let packed = image_tests::gz(&raw);
@@ -637,8 +884,8 @@ mod tests {
 
         let mut other = device.clone();
         other.size += 512;
-        assert!(open_drive(&other).is_err());
-        let mut drive = open_drive(&device).unwrap();
+        assert!(open_unless(&other, |_, _| Ok(None)).is_err());
+        let mut drive = open_unless(&device, |_, _| Ok(None)).unwrap();
         crate::engine::flash(&mut drive, &mut image, &manifest, &ctl).unwrap();
         let mut back = vec![0; raw.len().next_multiple_of(4096)];
         drive.read_at(0, &mut back).unwrap();

@@ -22,7 +22,7 @@ use objc2_io_kit::{
 
 use super::media::{Media, Mount, Snapshot};
 use super::unix::{check, cstring, ioctl, ioctl_none};
-use crate::device::Device;
+use crate::device::{self, Device};
 use crate::engine::Target;
 use crate::{Error, Result};
 
@@ -260,7 +260,12 @@ pub fn open_drive(device: &Device) -> Result<Drive> {
         .ok_or_else(|| Error::msg(format!("{} is not a drive.", device.path)))?;
     let id = device.sequence.ok_or_else(gone)?;
 
-    for point in snapshot()?.mounts_on(id)? {
+    // One snapshot decides whether the disk may be written and what is
+    // unmounted, so nothing else can be released. The caller has already
+    // decided about fixed disks.
+    let before = snapshot()?;
+    device::revalidate(device, &before.devices(true)?, true)?;
+    for point in before.mounts_on(id)? {
         let target = cstring(&point).map_err(|e| Error::io("Invalid mount point", e))?;
         // SAFETY: `target` is a valid C string.
         patiently(20, || check(unsafe { libc::unmount(target.as_ptr(), 0) })).map_err(|e| {
@@ -294,20 +299,11 @@ pub fn open_drive(device: &Device) -> Result<Drive> {
         ioctl(&file, DKIOCISWRITABLE, &mut writable).map_err(failed)?;
     }
     // The open disk keeps its name, so the registry now describes this handle.
-    let now = snapshot()?.devices(true)?;
-    let now = now.iter().find(|d| d.path == device.path).ok_or_else(gone)?;
+    device::revalidate(device, &snapshot()?.devices(true)?, true)?;
     if !file.metadata().map_err(failed)?.file_type().is_char_device()
-        || now.sequence != Some(id)
-        || now.size != device.size
         || u64::from(block).checked_mul(blocks) != Some(device.size)
     {
         return Err(gone());
-    }
-    if let Some(reason) = &now.protected {
-        return Err(Error::msg(format!(
-            "{} cannot be flashed: {reason}. Nothing was written.",
-            device.path
-        )));
     }
     if writable == 0 {
         return Err(Error::msg("The card is write-protected. Nothing was written."));

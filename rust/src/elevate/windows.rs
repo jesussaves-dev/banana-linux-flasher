@@ -235,7 +235,8 @@ mod tests {
             .spawn()
             .unwrap();
         let err = connect(&pipe, &process(other.id())).unwrap_err().to_string();
-        let _ = other.kill();
+        other.kill().unwrap();
+        other.wait().unwrap();
         assert!(err.contains("another program"), "{err}");
     }
 

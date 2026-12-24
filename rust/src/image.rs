@@ -2,7 +2,9 @@
 //!
 //! [`Image::preflight`] authenticates the compressed file and records the hash
 //! of every raw chunk. The engine compares each chunk with that record before
-//! writing it, so a file that changes afterwards is noticed in time.
+//! writing it, so a file that changes afterwards is noticed in time. The
+//! record is made from bytes which were authenticated themselves: the file
+//! belongs to the unprivileged user and may change between two reads.
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -96,7 +98,8 @@ impl Image {
         }
 
         self.rewind()?;
-        let mut raw = Raw::new(&self.file);
+        let mut source = Hashed { file: &self.file, hasher: Sha256::new() };
+        let mut raw = Raw::new(&mut source);
         let mut manifest = Manifest { raw_len: 0, chunks: Vec::new() };
         loop {
             ctl.check()?;
@@ -119,6 +122,12 @@ impl Image {
             let read = (&self.file).stream_position().map_err(read_error)?;
             ctl.progress(done / 2 + read / 2, total);
         }
+        let actual: Hash = source.hasher.finalize().into();
+        if actual != *expected {
+            return Err(Error::msg(
+                "The image changed while it was being checked. Nothing was written.",
+            ));
+        }
         if manifest.raw_len == 0 {
             return Err(Error::msg("The image is empty. Nothing was written."));
         }
@@ -134,6 +143,20 @@ impl Image {
     fn rewind(&mut self) -> Result<()> {
         self.file.seek(SeekFrom::Start(0)).map_err(read_error)?;
         Ok(())
+    }
+}
+
+/// Hashes the compressed data the decompressor receives.
+struct Hashed<'a> {
+    file: &'a File,
+    hasher: Sha256,
+}
+
+impl Read for Hashed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
     }
 }
 
@@ -240,6 +263,20 @@ pub(crate) mod tests {
         assert!(check(b"plain", &hash(b"plain"), 1 << 30).is_err());
         let empty = gz(b"");
         assert!(check(&empty, &hash(&empty), 1 << 30).unwrap_err().to_string().contains("empty"));
+    }
+
+    /// Windows prevents this with the share mode of the open file.
+    #[cfg(unix)]
+    #[test]
+    fn refuses_an_image_replaced_between_the_two_reads() {
+        let packed = gz(&sample(50_000));
+        let path = file(&packed);
+        let swap = |_| std::fs::write(&path, gz(&[7; 50_000])).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ctl = Control::new(&cancel, &swap);
+        let err =
+            Image::open(&path).unwrap().preflight(&hash(&packed), u64::MAX, &ctl).unwrap_err();
+        assert!(err.to_string().contains("changed while"), "{err}");
     }
 
     #[test]
