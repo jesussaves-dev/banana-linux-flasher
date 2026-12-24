@@ -1,0 +1,62 @@
+[package]
+name = "bananalinux-flasher"
+version = "3.0.0-dev.1"
+edition = "2024"
+rust-version = "1.95"
+description = "Flash BananaLinux and Banana Pocket images to a microSD card"
+repository = "https://github.com/Bananalinux/BananaLinuxFlasher"
+publish = false
+
+[[bin]]
+name = "BananaLinuxFlasher"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[features]
+default = ["gui"]
+# Without this feature only the storage, image and helper code is built. CI
+# uses that to type-check the privileged code for platforms it cannot link.
+gui = ["dep:eframe", "dep:rustls", "dep:ureq"]
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11", "wayland", "default_fonts"], optional = true }
+flate2 = "1.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier", "win-system-proxy"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = "0.3"
+objc2-io-kit = { version = "0.3", features = ["libc"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Used only for Windows targets, but Cargo selects build dependencies by host.
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

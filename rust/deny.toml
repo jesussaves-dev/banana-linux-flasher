@@ -1,0 +1,44 @@
+# cargo deny check
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+
+[licenses]
+# Permissive licences only; all of them allow distribution with a notice.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+# This package: its licence is for the project owner to choose.
+private = { ignore = true }
+
+[[licenses.exceptions]]
+# The bundled Ubuntu, Hack and icon fonts.
+crate = "epaint_default_fonts"
+allow = ["OFL-1.1", "Ubuntu-font-1.0"]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+# Would add a second TLS implementation with a large C and assembly build.
+deny = ["aws-lc-sys", "openssl-sys"]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
