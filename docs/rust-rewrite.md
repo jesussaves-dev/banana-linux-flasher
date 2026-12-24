@@ -201,8 +201,15 @@ Releases still come from the Python `release.yml`. After qualification:
 
 ## Qualification
 
-Done, on one Linux x64 computer and on GitHub's virtual machines. None of this
-is a test with a real card:
+Done with a real card:
+
+- [x] Linux, USB reader (Genesys 05e3:0748), 16 GB card, build `5fbf0936…`: the
+      BananaOS 0.8.1 image for the RG DS Plus was written and verified in 53
+      seconds, started with the `sudo` password, and the card boots on the
+      handheld
+
+Done without a real card, on one Linux x64 computer and on GitHub's virtual
+machines:
 
 - [x] Unit tests on Linux and Windows
 - [x] Flash and read back a loop device (Linux) and a virtual disk (Windows)
@@ -214,13 +221,13 @@ is a test with a real card:
 
 Open. Each item blocks a release:
 
-- [ ] Flash and boot a real card on Windows 10, Windows 11 and Linux, with a USB
-      reader and a built-in one
+- [ ] Flash and boot a real card on Windows 10 and Windows 11 with a USB reader,
+      and on Windows and Linux with a built-in one
 - [ ] Remove the card while writing and while verifying; cancel; close the window
 - [ ] Write-protected, full-size counterfeit and too small cards
 - [ ] Exchange the card between selection and confirmation
-- [ ] UAC accepted and refused; `sudo` with a right, wrong and missing password,
-      from the AppImage too
+- [ ] UAC accepted and refused; `sudo` with a wrong and a missing password, and
+      from the AppImage
 - [ ] The system disk is protected on real computers with LVM, LUKS, btrfs, ZFS,
       BitLocker, Storage Spaces and a USB startup disk
 - [ ] The window works over Remote Desktop and on scaled Windows monitors
