@@ -93,7 +93,7 @@ def main() -> int:
     # 1. The disk Windows runs from is found and protected.
     before = fb.list_devices()
     for device in before:
-        print(device)
+        print(ascii(device))
     os_disk = int(powershell(
         "(Get-Partition -DriveLetter $env:SystemDrive[0]).DiskNumber"))
     system = next(d for d in before if d["index"] == os_disk)
